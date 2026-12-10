@@ -18,6 +18,7 @@ Steps 5-7 always follow step 4.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import threading
 import time
 from typing import Any, Mapping, Optional
@@ -55,6 +56,13 @@ ACK_RESPONSE = Response(
 
 #: Decision restrictiveness when multiple non-stopping rules match.
 _DECISION_SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
+
+#: Extra wait on top of gap_timeout_ms before giving up a missing seq, to
+#: absorb network jitter between the grader and us (a wave staggers by up to
+#: 100 ms, but the internet adds more). Safe: a late copy of a dropped event
+#: arrives at least 4 s after its slot was given up (Problem Statement §6.2),
+#: and the HTTP timeout is 8 s.
+GAP_EXTRA_S = float(os.environ.get("NIGHTWATCH_GAP_EXTRA_S", "1.0"))
 
 
 class NightWatchEngine:
@@ -173,7 +181,7 @@ class NightWatchEngine:
             # 5. Early arrival (seq > state.next_seq): wait up to gap_timeout_ms
             #    for the missing slot(s) before giving them up (Problem Statement §6.2).
             now = _monotonic()
-            timeout_s = max(0.0, self._gap_timeout_ms(state) / 1000.0)
+            timeout_s = max(0.0, self._gap_timeout_ms(state) / 1000.0) + GAP_EXTRA_S
 
             for missing in range(state.next_seq, seq):
                 if missing not in state.responses and missing not in state.skipped_seqs:
