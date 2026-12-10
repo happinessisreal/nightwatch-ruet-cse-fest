@@ -184,16 +184,38 @@ class TestCurrentEventIncluded(unittest.TestCase):
             ", counting this one too,",
             ", this one included,",
             ", the current event also counts,",
+            ", the current event also counts if it qualifies,",
             ", counting the current one as well,",
             ", this one too,",
+            ", plus this one,",
+            ", this one counts too,",
+            ", current event also counts,",
         ):
             with self.subTest(inc=inc):
                 self.assertEqual(self.fact_for(inc), "f.out_sum_30m_inc")
 
     def test_exclusive_wordings(self) -> None:
-        for inc in ("", ", not counting this one,", ", not including this one,"):
+        for inc in (
+            "",
+            ", not counting this one,",
+            ", not including this one,",
+            ", without this one,",
+            ", without counting this one,",
+            ", this one does not count,",
+            ", the current event doesn't count,",
+            ", this one excluded,",
+        ):
             with self.subTest(inc=inc):
                 self.assertEqual(self.fact_for(inc), "f.out_sum_30m")
+
+    def test_unknown_device_risk_score_is_not_device_id(self) -> None:
+        text = (
+            "If the device risk score is missing or null, hold it for the analysts "
+            "as card testing, and keep checking the rest."
+        )
+        when = RuleCompiler().compile(Rule("R", 1, True, text)).when
+        self.assertTrue(when["fact"].startswith("unknown."), when)
+        self.assertEqual(when["op"], "is_missing")
 
 
 class TestBoundaryWording(unittest.TestCase):
@@ -346,6 +368,52 @@ class TestCollectKeywords(unittest.TestCase):
             ]
         }
         self.assertEqual(collect_keywords(tree), {"a", "b", "c", "d"})
+
+
+class TestSkipBrokenRule(unittest.TestCase):
+    """One unreadable rule is skipped; the rest of the ruleset still compiles."""
+
+    def test_bad_rule_never_matches_and_good_rule_survives(self) -> None:
+        from nightwatch.models import Ruleset
+
+        good = Rule(
+            "R-GOOD", 20, True,
+            "If the amount is 100 Taka or more, hold it as card testing, and keep checking the rest.",
+        )
+        bad = Rule("R-BAD", 10, True, "unparseable nonsense without outcome")
+        ruleset = Ruleset("R", "APPROVE", "NONE", [bad, good])
+        compiled, _, _, _ = RulesetCompiler().compile_ruleset(ruleset)
+        self.assertEqual([r.id for r in compiled], ["R-BAD", "R-GOOD"])
+        self.assertEqual(compiled[0].when, {"any": []})
+        self.assertEqual(compiled[1].then_decision, "HOLD")
+
+
+class TestHomeCityNegation(unittest.TestCase):
+    """'not made in the customer's home city' must compile to geo_is_home == false."""
+
+    def setUp(self) -> None:
+        self.compiler = RuleCompiler()
+
+    def when(self, condition: str) -> dict:
+        text = f"If {condition}, hold it as an account takeover and keep checking the rest."
+        return self.compiler.compile(Rule("R", 1, True, text)).when
+
+    def test_negative_wordings(self) -> None:
+        expected = {"fact": "txn.geo_is_home", "op": "eq", "value": False}
+        for condition in (
+            "the event was not made in the customer's home city",
+            "the payment wasn't made in the customer's home city",
+            "the transfer was made outside the customer's home city",
+            "the place is not the customer's home city",
+        ):
+            with self.subTest(condition=condition):
+                self.assertEqual(self.when(condition), expected)
+
+    def test_positive_wording_unchanged(self) -> None:
+        self.assertEqual(
+            self.when("the event was made in the customer's home city"),
+            {"fact": "txn.geo_is_home", "op": "eq", "value": True},
+        )
 
 
 if __name__ == "__main__":
