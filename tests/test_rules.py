@@ -163,6 +163,61 @@ class TestOutcomeVocabulary(unittest.TestCase):
             )
 
 
+class TestCurrentEventIncluded(unittest.TestCase):
+    """f.out_sum_30m vs f.out_sum_30m_inc differ only by "this one counts too"."""
+
+    OUT = (
+        "the total amount of outgoing payments (transfers, MFS cash-outs, card payments "
+        "or bill payments) from the same account in the 30 minutes before this one{inc}"
+    )
+
+    def fact_for(self, inc: str) -> str:
+        text = (
+            "If " + self.OUT.format(inc=inc) + " is more than 100000, hold it for the "
+            "analysts as mule activity, and keep checking the rest."
+        )
+        return RuleCompiler().compile(Rule("R", 1, True, text)).when["fact"]
+
+    def test_inclusive_wordings(self) -> None:
+        for inc in (
+            ", including this one,",
+            ", counting this one too,",
+            ", this one included,",
+            ", the current event also counts,",
+            ", the current event also counts if it qualifies,",
+            ", counting the current one as well,",
+            ", this one too,",
+            ", plus this one,",
+            ", this one counts too,",
+            ", current event also counts,",
+        ):
+            with self.subTest(inc=inc):
+                self.assertEqual(self.fact_for(inc), "f.out_sum_30m_inc")
+
+    def test_exclusive_wordings(self) -> None:
+        for inc in (
+            "",
+            ", not counting this one,",
+            ", not including this one,",
+            ", without this one,",
+            ", without counting this one,",
+            ", this one does not count,",
+            ", the current event doesn't count,",
+            ", this one excluded,",
+        ):
+            with self.subTest(inc=inc):
+                self.assertEqual(self.fact_for(inc), "f.out_sum_30m")
+
+    def test_unknown_device_risk_score_is_not_device_id(self) -> None:
+        text = (
+            "If the device risk score is missing or null, hold it for the analysts "
+            "as card testing, and keep checking the rest."
+        )
+        when = RuleCompiler().compile(Rule("R", 1, True, text)).when
+        self.assertTrue(when["fact"].startswith("unknown."), when)
+        self.assertEqual(when["op"], "is_missing")
+
+
 class TestBoundaryWording(unittest.TestCase):
     """The boundary words of Rule Language §1.7."""
 

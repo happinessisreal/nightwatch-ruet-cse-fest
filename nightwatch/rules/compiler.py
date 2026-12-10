@@ -726,14 +726,27 @@ _WINDOW_RE = re.compile(
     r"\b(?:in|over|during|for)\s+the\s+(?:last\s+|past\s+)?(\d+)\s*minutes?\s*(?:before(?:\s+this\s+(?:event|one|transfer|payment|cash-?out|login))?)?"
 )
 
+# The desk's wording is free (Rule Language §1.7), so "the current event counts
+# too" comes in many forms: "including this one", "counting this one too",
+# "this one included", "the current event also counts" ... Negated forms
+# ("not counting this one", "not including this one", "without this one",
+# "this one does not count") are stripped first so they never match as inclusive.
+_THIS_ONE = r"(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
+
 _EXCLUDES_CURRENT_RE = re.compile(
-    r"\b(?:(?:not\s+including|excluding)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
-    r"|(?:the\s+)?(?:current|this)\s+(?:event|one|payment|transfer|cash-?out)\s+does\s+not\s+count)\b"
+    r"\b(?:"
+    rf"(?:not\s+(?:including|counting)|excluding|without(?:\s+(?:including|counting))?)\s+{_THIS_ONE}"
+    rf"|{_THIS_ONE}\s+(?:(?:does\s+not|doesn'?t)\s+count|(?:is\s+)?(?:not\s+included|excluded))"
+    r"|current\s+event\s+(?:does\s+not|doesn'?t)\s+count"
+    r")\b"
 )
 
 _INCLUDES_CURRENT_RE = re.compile(
-    r"\b(?:(?:also\s+)?(?:including|counting)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
-    r"|(?:the\s+)?(?:current|this)\s+(?:event|one|payment|transfer|cash-?out)\s+also\s+counts(?:\s+if\s+it\s+qualifies)?)\b"
+    r"\b(?:"
+    rf"(?:also\s+)?(?:including|counting|plus)\s+{_THIS_ONE}(?:\s+(?:too|also|as\s+well))?"
+    rf"|{_THIS_ONE}\s+(?:included|too|as\s+well|(?:also\s+counts|counts(?:\s+(?:too|also|as\s+well))?)(?:\s+if\s+it\s+qualifies)?)"
+    r"|current\s+event\s+(?:also\s+counts|counts(?:\s+(?:too|also|as\s+well))?)(?:\s+if\s+it\s+qualifies)?"
+    r")\b"
 )
 
 
@@ -1133,15 +1146,17 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         work = (work[:wm.start()] + " " + work[wm.end():]).strip()
 
     # Strip explicit exclusions BEFORE checking inclusions so "not including this one"
-    # never false-positives as `includes_current=True`.
-    excludes_current = bool(_EXCLUDES_CURRENT_RE.search(work))
-    if excludes_current:
-        work = _EXCLUDES_CURRENT_RE.sub(" ", work).strip()
-
+    # or "not counting this one" never false-positives as `includes_current=True`.
+    excludes_current = False
     includes_current = False
-    if not excludes_current and _INCLUDES_CURRENT_RE.search(work):
-        includes_current = True
-        work = _INCLUDES_CURRENT_RE.sub(" ", work).strip()
+    if window is not None:
+        excludes_current = bool(_EXCLUDES_CURRENT_RE.search(work))
+        if excludes_current:
+            work = _EXCLUDES_CURRENT_RE.sub(" ", work).strip()
+
+        if not excludes_current and _INCLUDES_CURRENT_RE.search(work):
+            includes_current = True
+            work = _INCLUDES_CURRENT_RE.sub(" ", work).strip()
 
     # Detect and strip inline feature filter clauses so their numbers/operators aren't mistaken for leaf operators!
     has_small_card_filter = False
@@ -1196,6 +1211,14 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
 
     # 2. Extract operator and value for built-in facts and event fields
     op, val, subj = _extract_op_and_value(work, strings, lists)
+
+    # No keyword in the table is a score (Rule Language §1.6 item 5). Catch
+    # phrases like "device risk score" or "account risk score" before loose
+    # single-word event field matchers (`device`, `account`, `merchant`, `agent`).
+    if op is not None and re.search(r"\bscore\b", subj):
+        slug = re.sub(r"[^a-z0-9]+", "_", subj).strip("_")[:48]
+        if slug:
+            return {"fact": f"unknown.{slug}", "op": op, "value": val}
 
     # --- Built-in facts (8) ---
     # 2a. counterparty.mins_since_beneficiary_add
