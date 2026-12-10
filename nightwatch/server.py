@@ -81,8 +81,15 @@ class NightWatchHandler(BaseHTTPRequestHandler):
         return path or "/"
 
     def _read_body(self) -> bytes | None:
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer_encoding:
+            return self._read_chunked_body()
+
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return b""
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(raw_length)
         except (TypeError, ValueError):
             return None
         if length < 0 or length > MAX_BODY_BYTES:
@@ -90,6 +97,39 @@ class NightWatchHandler(BaseHTTPRequestHandler):
         if length == 0:
             return b""
         return self.rfile.read(length)
+
+    def _read_chunked_body(self) -> bytes | None:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                return None
+            size_part = line.split(b";", 1)[0].strip()
+            try:
+                chunk_size = int(size_part, 16)
+            except ValueError:
+                return None
+            if chunk_size < 0:
+                return None
+            if chunk_size == 0:
+                # Consume trailing headers up to the empty line.
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                return b"".join(chunks)
+            total += chunk_size
+            if total > MAX_BODY_BYTES:
+                return None
+            data = self.rfile.read(chunk_size)
+            if len(data) != chunk_size:
+                return None
+            chunks.append(data)
+            # Consume trailing CRLF after chunk payload.
+            crlf = self.rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                return None
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

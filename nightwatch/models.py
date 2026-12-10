@@ -6,6 +6,7 @@ Everything here is plain data: the engine mutates state, this module describes i
 from __future__ import annotations
 
 import datetime as dt
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
@@ -68,20 +69,27 @@ OUTGOING_KINDS = ("TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY")
 DHAKA_TZ = dt.timezone(dt.timedelta(hours=6))
 
 
+_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
 def parse_ts(value: Any) -> dt.datetime:
     """Parse a `YYYY-MM-DDTHH:MM:SS+06:00` timestamp into an aware datetime.
 
-    Raises ValueError for anything malformed; the caller turns that into an
-    INVALID_FIELD error response.
+    Raises ValueError for anything malformed (including date-only or naive
+    timestamps); the caller turns that into an INVALID_FIELD error response.
     """
     if not isinstance(value, str):
         raise ValueError("timestamp must be a string")
     text = value.strip()
+    if not _TS_RE.match(text):
+        raise ValueError("timestamp must include date, time and timezone offset")
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     parsed = dt.datetime.fromisoformat(text)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=DHAKA_TZ)
+        raise ValueError("timestamp must be timezone-aware")
     return parsed
 
 

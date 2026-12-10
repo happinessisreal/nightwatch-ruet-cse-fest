@@ -46,9 +46,15 @@ def _raw_counterparty(raw: Mapping[str, Any]) -> Mapping[str, Any]:
     return counterparty if isinstance(counterparty, Mapping) else {}
 
 
-def _in_window(entry: HistoryEntry, now: dt.datetime, minutes: int) -> bool:
-    """Both ends of the window are included (Rule Language §1.6, item 4)."""
+def _in_window(entry: HistoryEntry, now: dt.datetime, minutes: Optional[int]) -> bool:
+    """Both ends of the window are included (Rule Language §1.6, item 4).
+
+    When ``minutes`` is None (unbounded ``latest`` features), any earlier
+    event with ``entry.ts <= now`` qualifies.
+    """
     delta = (now - entry.ts).total_seconds()
+    if minutes is None:
+        return delta >= -1e-9
     return -1e-9 <= delta <= minutes * 60 + 1e-9
 
 
@@ -75,32 +81,41 @@ def compute_feature(
 
     amount = _raw_amount(event)
 
-    if feature.kind == "mins_since":
-        return _mins_since(feature, current_key, event_ts, history)
+    current_seq = event.get("seq")
+    if not isinstance(current_seq, int) or isinstance(current_seq, bool):
+        current_seq = None
 
-    candidates = _candidates(feature, current_key, event_ts, history)
+    if feature.kind == "mins_since":
+        return _mins_since(feature, current_key, event_ts, history, current_seq)
+
+    candidates = _candidates(feature, current_key, event_ts, history, current_seq)
     if feature.includes_current and _current_qualifies(feature, event, amount):
-        candidates = list(candidates) + [(event_ts, event)]
+        candidates = list(candidates) + [(event_ts, current_seq or 0, event)]
 
     if feature.kind == "count":
         return len(candidates)
     if feature.kind == "distinct":
-        return len({_distinct_value(feature, raw) for _, raw in candidates})
+        distinct_vals = set()
+        for _, _, raw in candidates:
+            dv = _distinct_value(feature, raw)
+            if dv is not None:
+                distinct_vals.add(dv)
+        return len(distinct_vals)
     if feature.kind == "sum":
         total = 0
-        for _, raw in candidates:
+        for _, _, raw in candidates:
             value = _raw_amount(raw)
             if value is not None:
                 total += value
         return total
     if feature.kind == "max":
-        values = [v for v in (_raw_amount(raw) for _, raw in candidates) if v is not None]
+        values = [v for v in (_raw_amount(raw) for _, _, raw in candidates) if v is not None]
         return max(values) if values else None
     if feature.kind == "latest":
         if not candidates:
             return None
-        latest = max(candidates, key=lambda pair: pair[0])
-        value = latest[1].get(feature.value_key or "")
+        latest = max(candidates, key=lambda triple: (triple[0], triple[1]))
+        value = latest[2].get(feature.value_key or "")
         return value if isinstance(value, str) else None
     return None
 
@@ -131,10 +146,13 @@ def _candidates(
     current_key: Any,
     event_ts: dt.datetime,
     history: list[HistoryEntry],
-) -> list[tuple[dt.datetime, Mapping[str, Any]]]:
+    current_seq: Optional[int] = None,
+) -> list[tuple[dt.datetime, int, Mapping[str, Any]]]:
     """The earlier events that qualify for the feature."""
-    found: list[tuple[dt.datetime, Mapping[str, Any]]] = []
+    found: list[tuple[dt.datetime, int, Mapping[str, Any]]] = []
     for entry in history:
+        if current_seq is not None and entry.seq >= current_seq:
+            continue
         if entry.type not in feature.event_types:
             continue
         if _entry_key(entry, feature) != current_key:
@@ -148,12 +166,14 @@ def _candidates(
             continue
         if feature.predicate is not None and not feature.predicate(entry.raw):
             continue
-        found.append((entry.ts, entry.raw))
+        found.append((entry.ts, entry.seq, entry.raw))
     return found
 
 
 def _current_qualifies(feature: Feature, event: Mapping[str, Any], amount: Optional[int]) -> bool:
     """Does the current event itself count for this feature?"""
+    if event.get("type") not in feature.event_types:
+        return False
     if feature.amount_min is not None and (amount is None or amount < feature.amount_min):
         return False
     if feature.amount_max is not None and (amount is None or amount > feature.amount_max):
@@ -164,7 +184,7 @@ def _current_qualifies(feature: Feature, event: Mapping[str, Any], amount: Optio
 
 
 def _distinct_value(feature: Feature, raw: Mapping[str, Any]) -> Any:
-    """The value a distinct count is taken over."""
+    """The value a distinct count is taken over, or None if missing."""
     if feature.value_key == "agent_id":
         value = raw.get("agent_id")
     elif feature.value_key == "account_id":
@@ -175,6 +195,8 @@ def _distinct_value(feature: Feature, raw: Mapping[str, Any]) -> Any:
         value = raw.get("device_id")
     else:
         value = None
+    if value is None:
+        return None
     # "Values of different types differ" - keep the type in the key.
     return (type(value).__name__, value)
 
@@ -184,10 +206,15 @@ def _mins_since(
     current_key: Any,
     event_ts: dt.datetime,
     history: list[HistoryEntry],
+    current_seq: Optional[int] = None,
 ) -> Optional[int]:
     """Whole minutes, rounded down, since the latest qualifying earlier event."""
     best: Optional[dt.datetime] = None
     for entry in history:
+        if current_seq is not None and entry.seq >= current_seq:
+            continue
+        if entry.ts > event_ts:
+            continue
         if entry.type not in feature.event_types:
             continue
         if _entry_key(entry, feature) != current_key:
@@ -267,13 +294,10 @@ def compute_builtin_fact(
     if keyword == "counterparty.confirmed_fraud":
         if event_type != "TRANSFER":
             return None
-        account = state.account_for(event.get("account_id") or "")
-        if account is None:
-            return False
         payee = _raw_counterparty(event).get("account_id")
         if not isinstance(payee, str):
             return False
-        return payee in account.confirmed_fraud_payees
+        return payee in state.confirmed_fraud_payees
 
     if keyword == "counterparty.mins_since_beneficiary_add":
         if event_type != "TRANSFER":
@@ -284,8 +308,15 @@ def compute_builtin_fact(
         customer_id = _raw_customer(event).get("id")
         if not isinstance(customer_id, str):
             return None
+        current_seq = event.get("seq")
+        if not isinstance(current_seq, int) or isinstance(current_seq, bool):
+            current_seq = None
         best: Optional[dt.datetime] = None
         for entry in state.history:
+            if current_seq is not None and entry.seq >= current_seq:
+                continue
+            if entry.ts > event_ts:
+                continue
             if entry.type != "BENEFICIARY_ADD":
                 continue
             if _raw_customer(entry.raw).get("id") != customer_id:

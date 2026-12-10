@@ -9,8 +9,8 @@ The pipeline, for every valid, new money event:
 5. Hold capacity -> a HOLD that exceeds this hour's capacity becomes APPROVE
    with ["HOLD_CAPACITY_EXCEEDED"].
 6. Freeze -> a DECLINE whose matched rule asks to freeze freezes the account.
-7. Apply and store -> apply the money effect, set balance_after, store the
-   response under its seq.
+7. Apply and store -> apply the money effect, set balance_after (available
+   balance), store the response under its seq.
 
 Steps 5-7 always follow step 4.
 """
@@ -19,17 +19,22 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+import time
 from typing import Any, Mapping, Optional
 
 from .facts import compute_facts
 from .models import (
+    AGE_BANDS,
     DHAKA_TZ,
+    ENTRY_MODES,
+    EVENT_TYPES,
     MONEY_IN_TYPES,
     MONEY_OUT_TYPES,
+    RAILS,
+    SEGMENTS,
+    VERDICTS,
     AccountConfig,
-    CompiledRule,
     ErrorResponse,
-    Event,
     Response,
     Rule,
     Ruleset,
@@ -48,21 +53,23 @@ ACK_RESPONSE = Response(
     actions=[],
 )
 
+#: Decision restrictiveness when multiple non-stopping rules match.
+_DECISION_SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
+
 
 class NightWatchEngine:
     """Holds the state of every session and decides every event.
 
     Sessions are isolated: nothing carries over from one night to another.
+    Within each session, a `threading.Condition` coordinates strict `seq`
+    ordering across concurrent requests and out-of-order waves, holding early
+    events up to `config.gap_timeout_ms` before giving up a missing slot.
     """
 
     def __init__(self) -> None:
         self._sessions: dict[str, SessionState] = {}
         #: Guards the session registry itself.
         self._lock = threading.Lock()
-        #: One lock per session: the events of a night are handled one at a
-        #: time, while different nights run in parallel (Problem Statement §6:
-        #: several nights run at the same time).
-        self._session_locks: dict[str, threading.Lock] = {}
         self._compiler = RulesetCompiler()
 
     # -- session lifecycle -----------------------------------------------------
@@ -74,7 +81,6 @@ class NightWatchEngine:
     def reset(self) -> None:
         with self._lock:
             self._sessions.clear()
-            self._session_locks.clear()
 
     # -- the entry point -------------------------------------------------------
 
@@ -90,98 +96,109 @@ class NightWatchEngine:
         session_id = raw["session_id"]
         seq = raw["seq"]
 
-        with self._lock:
-            state = self._sessions.get(session_id)
-            if state is None:
-                if raw["type"] != "SESSION_START":
-                    return 400, {"error": "UNKNOWN_SESSION"}
-                # The session is created together with its lock, so two
-                # SESSION_STARTs for the same night cannot race.
-                state = self._create_session(raw)
-                session_lock = self._session_locks[session_id]
-                fresh = True
+        # Validate SESSION_START config BEFORE touching the session registry so
+        # an invalid SESSION_START (400) never leaves a zombie session (§8.4).
+        if raw["type"] == "SESSION_START":
+            with self._lock:
+                existing = self._sessions.get(session_id)
+            if existing is None:
+                parsed_cfg, cfg_err = self._parse_session_config(raw["config"])
+                if cfg_err is not None:
+                    return cfg_err.status, cfg_err.to_body()
+                assert parsed_cfg is not None
+                with self._lock:
+                    existing = self._sessions.get(session_id)
+                    if existing is None:
+                        state = SessionState(session_id=session_id)
+                        self._sessions[session_id] = state
+                        fresh = True
+                    else:
+                        state = existing
+                        fresh = False
+                with state.cond:
+                    if fresh:
+                        return self._handle_session_start(state, raw, parsed_cfg)
+                    # Duplicate or conflicting SESSION_START after concurrent creation
+                    stored = state.responses.get(seq)
+                    if stored is not None:
+                        if _same_payload(state.payloads.get(seq), raw):
+                            return stored
+                        return 409, {"error": "PAYLOAD_MISMATCH"}
+                    return 409, {"error": "STALE_SEQ"}
             else:
-                session_lock = self._session_locks[session_id]
-                fresh = False
+                state = existing
+        else:
+            with self._lock:
+                state = self._sessions.get(session_id)
+            if state is None:
+                return 400, {"error": "UNKNOWN_SESSION"}
 
-        with session_lock:
-            if fresh:
-                return self._handle_session_start(state, raw)
+        with state.cond:
+            return self._handle_in_session(state, raw)
 
-            # A duplicate delivery gets exactly the response given the first time.
+    # -- per-session sequencing & gap buffer -----------------------------------
+
+    def _handle_in_session(
+        self, state: SessionState, raw: Mapping[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        """Coordinate strict seq order inside `state.cond` (already held)."""
+        seq = raw["seq"]
+
+        while True:
+            # 1. Duplicate delivery (including duplicates of 422 / SESSION_START)
             stored = state.responses.get(seq)
             if stored is not None:
                 if _same_payload(state.payloads.get(seq), raw):
                     return stored
                 return 409, {"error": "PAYLOAD_MISMATCH"}
 
-            if seq in state.skipped_seqs:
-                # The night already gave up this seq's slot: the event was
-                # lost, and a late copy of it is stale.
+            # 2. Late copy of a skipped / passed seq -> 409 STALE_SEQ
+            if seq in state.skipped_seqs or seq < state.next_seq:
                 return 409, {"error": "STALE_SEQ"}
 
-            # A late copy of an event whose slot was given up is stale, even
-            # though the night never got round to recording the skip: the wait
-            # for that slot started when the night passed it.
-            if self._slot_expired(state, seq):
-                state.skipped_seqs.add(seq)
-                return 409, {"error": "STALE_SEQ"}
+            # 3. Validate UNKNOWN_ACCOUNT before waiting or mutating any state (§8.4)
+            acc_err = self._validate_accounts(state, raw)
+            if acc_err is not None:
+                return acc_err.status, acc_err.to_body()
 
-            self._expire_gaps(state, raw)
-            return self._handle_event(state, raw)
+            # 4. Our turn!
+            if seq == state.next_seq:
+                state.waiting_since.pop(seq, None)
+                result = self._handle_event(state, raw)
+                state.current_seq = max(state.current_seq, seq)
+                state.next_seq = seq + 1
+                state.cond.notify_all()
+                return result
 
-    # -- validation ------------------------------------------------------------
+            # 5. Early arrival (seq > state.next_seq): wait up to gap_timeout_ms
+            #    for the missing slot(s) before giving them up (Problem Statement §6.2).
+            now = _monotonic()
+            timeout_s = max(0.0, self._gap_timeout_ms(state) / 1000.0)
+
+            for missing in range(state.next_seq, seq):
+                if missing not in state.responses and missing not in state.skipped_seqs:
+                    state.waiting_since.setdefault(missing, now)
+
+            gap = state.next_seq
+            started = state.waiting_since.setdefault(gap, now)
+            remaining = timeout_s - (now - started)
+
+            if remaining <= 0.0:
+                # Give up this missing slot permanently and advance.
+                state.skipped_seqs.add(gap)
+                state.waiting_since.pop(gap, None)
+                state.next_seq += 1
+                state.cond.notify_all()
+                continue
+
+            state.cond.wait(timeout=remaining)
 
     def _gap_timeout_ms(self, state: SessionState) -> float:
         return (
             state.config.gap_timeout_ms if state.config else DEFAULT_GAP_TIMEOUT_MS
         )
 
-    def _slot_expired(self, state: SessionState, seq: int) -> bool:
-        """Has the night already given up the slot for this seq?
-
-        The wait for a missing seq starts when the night passes it, i.e. when
-        the next seq arrives. Once the wait has run past the gap timeout the
-        slot belongs to the night no more and any copy arriving later is a
-        stale late copy (Problem Statement §6.2).
-        """
-        started = state.waiting_since.get(seq)
-        if started is None:
-            return False
-        waited_ms = (_now() - started).total_seconds() * 1000
-        return waited_ms >= self._gap_timeout_ms(state)
-
-    def _expire_gaps(self, state: SessionState, raw: Mapping[str, Any]) -> None:
-        """Give up the slots of the events that never arrived.
-
-        The night advances through the seqs in order. When it reaches a seq
-        that has not arrived, it waits for it - but never for ever: after
-        `gap_timeout_ms` the slot is given up and the night moves on
-        (Problem Statement §6.2). A late copy of a given-up event is stale.
-        """
-        now = _now()
-        target = raw["seq"]
-        timeout_ms = self._gap_timeout_ms(state)
-
-        # The night needs every seq from the one after the last one it has
-        # processed up to the seq that just arrived. Each missing one starts
-        # its wait now.
-        for seq in range(state.current_seq + 1, target):
-            if seq in state.responses:
-                continue
-            started = state.waiting_since.setdefault(seq, now)
-            waited_ms = (now - started).total_seconds() * 1000
-            if waited_ms >= timeout_ms:
-                # The wait ran out: the slot is given up for good.
-                state.skipped_seqs.add(seq)
-                state.waiting_since.pop(seq, None)
-
-        # The event that just arrived fills the gap, so the wait for it ends.
-        state.waiting_since.pop(target, None)
-
-        # The night has moved as far as this event.
-        if target > state.current_seq:
-            state.current_seq = target
+    # -- validation ------------------------------------------------------------
 
     def _validate(self, raw: Mapping[str, Any]) -> Optional[ErrorResponse]:
         """Check the envelope and the fields of the event's type (§7, §8.4)."""
@@ -191,14 +208,13 @@ class NightWatchEngine:
 
         if not isinstance(raw["session_id"], str) or not raw["session_id"]:
             return ErrorResponse(400, "INVALID_FIELD")
-        if isinstance(raw["seq"], bool) or not isinstance(raw["seq"], int):
+        if isinstance(raw["seq"], bool) or not isinstance(raw["seq"], int) or raw["seq"] <= 0:
             return ErrorResponse(400, "INVALID_FIELD")
         if not isinstance(raw["type"], str):
             return ErrorResponse(400, "INVALID_FIELD")
 
-        from .models import EVENT_TYPES
-
-        if raw["type"] not in EVENT_TYPES:
+        event_type = raw["type"]
+        if event_type not in EVENT_TYPES:
             return ErrorResponse(400, "UNKNOWN_TYPE")
 
         for field_name in ("ts", "received_at"):
@@ -207,89 +223,213 @@ class NightWatchEngine:
             except (ValueError, TypeError):
                 return ErrorResponse(400, "INVALID_FIELD")
 
-        # The fields each type requires (Problem Statement §7.3).
-        required = _REQUIRED_FIELDS.get(raw["type"], ())
+        # Required top-level fields for this event type (§7.3).
+        required = _REQUIRED_FIELDS.get(event_type, ())
         for field_name in required:
             if field_name not in raw or raw[field_name] is None:
                 return ErrorResponse(400, "MISSING_FIELD")
 
-        # A money event's amount must be a positive whole number (§7.4).
-        if raw["type"] in MONEY_IN_TYPES or raw["type"] in MONEY_OUT_TYPES:
+        # String fields (§7.4)
+        for str_field in _STRING_FIELDS.get(event_type, ()):
+            val = raw.get(str_field)
+            if not isinstance(val, str) or not val:
+                return ErrorResponse(400, "INVALID_FIELD")
+
+        # Optional memo (§7.3–7.4): absent or null is fine; otherwise must be string.
+        if event_type in ("TRANSFER", "MFS_CASHOUT"):
+            memo = raw.get("memo")
+            if memo is not None and not isinstance(memo, str):
+                return ErrorResponse(400, "INVALID_FIELD")
+
+        # Money amount must be a positive whole integer (§7.4).
+        if event_type in MONEY_IN_TYPES or event_type in MONEY_OUT_TYPES:
             amount = raw.get("amount")
-            if isinstance(amount, bool) or not isinstance(amount, int):
-                return ErrorResponse(400, "INVALID_FIELD")
-            if amount <= 0:
+            if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
                 return ErrorResponse(400, "INVALID_FIELD")
 
-        if raw["type"] == "TRANSFER":
-            rail = raw.get("rail")
-            if rail not in ("NPSB", "BEFTN", "RTGS", "INTERNAL"):
+        # Customer block (§7.5)
+        if "customer" in required:
+            err = self._validate_customer(raw.get("customer"))
+            if err is not None:
+                return err
+
+        # Type-specific blocks & enums (§7.4, §7.6)
+        if event_type == "TRANSFER":
+            if raw.get("rail") not in RAILS:
+                return ErrorResponse(400, "INVALID_FIELD")
+            err = self._validate_counterparty(raw.get("counterparty"))
+            if err is not None:
+                return err
+
+        elif event_type == "CARD_TXN":
+            if raw.get("entry_mode") not in ENTRY_MODES:
+                return ErrorResponse(400, "INVALID_FIELD")
+            err = self._validate_merchant(raw.get("merchant"))
+            if err is not None:
+                return err
+
+        elif event_type == "BENEFICIARY_ADD":
+            err = self._validate_beneficiary(raw.get("beneficiary"))
+            if err is not None:
+                return err
+
+        elif event_type == "LOGIN":
+            if not isinstance(raw.get("success"), bool):
                 return ErrorResponse(400, "INVALID_FIELD")
 
-        if raw["type"] == "CARD_TXN":
-            if raw.get("entry_mode") not in ("ONLINE", "POS"):
+        elif event_type == "ANALYST_VERDICT":
+            ref_seq = raw.get("ref_seq")
+            if isinstance(ref_seq, bool) or not isinstance(ref_seq, int) or ref_seq <= 0:
+                return ErrorResponse(400, "INVALID_FIELD")
+            if raw.get("verdict") not in VERDICTS:
                 return ErrorResponse(400, "INVALID_FIELD")
 
-        if raw["type"] == "ANALYST_VERDICT":
-            if raw.get("verdict") not in ("FRAUD", "LEGIT"):
-                return ErrorResponse(400, "INVALID_FIELD")
-
-        if raw["type"] == "RULES_UPDATE":
+        elif event_type == "RULES_UPDATE":
             if not isinstance(raw.get("rules"), Mapping):
-                return ErrorResponse(400, "MISSING_FIELD")
+                return ErrorResponse(400, "INVALID_FIELD")
 
-        if raw["type"] == "SESSION_START":
-            config = raw.get("config")
-            if not isinstance(config, Mapping):
-                return ErrorResponse(400, "MISSING_FIELD")
+        elif event_type == "SESSION_START":
+            if not isinstance(raw.get("config"), Mapping):
+                return ErrorResponse(400, "INVALID_FIELD")
 
         return None
 
-    # -- SESSION_START ---------------------------------------------------------
+    def _validate_customer(self, customer: Any) -> Optional[ErrorResponse]:
+        if not isinstance(customer, Mapping):
+            return ErrorResponse(400, "INVALID_FIELD")
+        for key in (
+            "id", "segment", "age_band", "account_age_days",
+            "last_active_days", "avg_monthly_out", "home_geo",
+        ):
+            if key not in customer or customer[key] is None:
+                return ErrorResponse(400, "MISSING_FIELD")
+        if not isinstance(customer["id"], str) or not customer["id"]:
+            return ErrorResponse(400, "INVALID_FIELD")
+        if customer["segment"] not in SEGMENTS:
+            return ErrorResponse(400, "INVALID_FIELD")
+        if customer["age_band"] not in AGE_BANDS:
+            return ErrorResponse(400, "INVALID_FIELD")
+        for int_key in ("account_age_days", "last_active_days", "avg_monthly_out"):
+            val = customer[int_key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                return ErrorResponse(400, "INVALID_FIELD")
+        if not isinstance(customer["home_geo"], str) or not customer["home_geo"]:
+            return ErrorResponse(400, "INVALID_FIELD")
+        return None
 
-    def _create_session(self, raw: Mapping[str, Any]) -> SessionState:
-        """Build the state of a new night and register it.
+    def _validate_counterparty(self, cp: Any) -> Optional[ErrorResponse]:
+        if not isinstance(cp, Mapping):
+            return ErrorResponse(400, "INVALID_FIELD")
+        for key in ("account_id", "bank", "name"):
+            if key not in cp or cp[key] is None:
+                return ErrorResponse(400, "MISSING_FIELD")
+            if not isinstance(cp[key], str) or not cp[key]:
+                return ErrorResponse(400, "INVALID_FIELD")
+        # §7.6: "first_seen: The date (YYYY-MM-DD) ... or null. The key itself is required."
+        if "first_seen" not in cp:
+            return ErrorResponse(400, "MISSING_FIELD")
+        first_seen = cp["first_seen"]
+        if first_seen is not None:
+            if not isinstance(first_seen, str):
+                return ErrorResponse(400, "INVALID_FIELD")
+            try:
+                dt.date.fromisoformat(first_seen)
+            except ValueError:
+                return ErrorResponse(400, "INVALID_FIELD")
+        return None
 
-        The caller holds the registry lock, so two SESSION_STARTs for the
-        same night cannot race.
-        """
-        session_id = raw["session_id"]
-        state = SessionState(session_id=session_id)
-        self._sessions[session_id] = state
-        self._session_locks[session_id] = threading.Lock()
-        return state
+    def _validate_beneficiary(self, ben: Any) -> Optional[ErrorResponse]:
+        if not isinstance(ben, Mapping):
+            return ErrorResponse(400, "INVALID_FIELD")
+        for key in ("account_id", "bank", "name"):
+            if key not in ben or ben[key] is None:
+                return ErrorResponse(400, "MISSING_FIELD")
+            if not isinstance(ben[key], str) or not ben[key]:
+                return ErrorResponse(400, "INVALID_FIELD")
+        return None
 
-    def _handle_session_start(self, state: SessionState, raw: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
-        session_id = raw["session_id"]
-        seq = raw["seq"]
-        config_raw = raw["config"]
+    def _validate_merchant(self, merchant: Any) -> Optional[ErrorResponse]:
+        if not isinstance(merchant, Mapping):
+            return ErrorResponse(400, "INVALID_FIELD")
+        for key in ("id", "category", "country"):
+            if key not in merchant or merchant[key] is None:
+                return ErrorResponse(400, "MISSING_FIELD")
+            if not isinstance(merchant[key], str) or not merchant[key]:
+                return ErrorResponse(400, "INVALID_FIELD")
+        return None
+
+    def _validate_accounts(
+        self, state: SessionState, raw: Mapping[str, Any]
+    ) -> Optional[ErrorResponse]:
+        event_type = raw["type"]
+        if event_type in MONEY_IN_TYPES or event_type in MONEY_OUT_TYPES:
+            account_id = raw.get("account_id")
+            if not isinstance(account_id, str) or account_id not in state.accounts:
+                return ErrorResponse(400, "UNKNOWN_ACCOUNT")
+            if event_type == "TRANSFER" and raw.get("rail") == "INTERNAL":
+                counterparty = raw.get("counterparty") or {}
+                payee = counterparty.get("account_id")
+                if not isinstance(payee, str) or payee not in state.accounts:
+                    return ErrorResponse(400, "UNKNOWN_ACCOUNT")
+        return None
+
+    def _parse_session_config(
+        self, config_raw: Mapping[str, Any]
+    ) -> tuple[Optional[SessionConfig], Optional[ErrorResponse]]:
+        for req_key in ("hold_capacity_per_hour", "gap_timeout_ms", "accounts", "rules"):
+            if req_key not in config_raw or config_raw[req_key] is None:
+                return None, ErrorResponse(400, "MISSING_FIELD")
+
+        accounts_raw = config_raw.get("accounts")
+        if not isinstance(accounts_raw, list):
+            return None, ErrorResponse(400, "INVALID_FIELD")
 
         accounts: list[AccountConfig] = []
-        for entry in config_raw.get("accounts") or []:
+        for entry in accounts_raw:
             if not isinstance(entry, Mapping):
-                return 400, {"error": "INVALID_FIELD"}
+                return None, ErrorResponse(400, "INVALID_FIELD")
             account_id = entry.get("account_id")
             customer_id = entry.get("customer_id")
             balance = entry.get("balance")
-            if not isinstance(account_id, str) or not isinstance(customer_id, str):
-                return 400, {"error": "INVALID_FIELD"}
+            if not isinstance(account_id, str) or not account_id:
+                return None, ErrorResponse(400, "INVALID_FIELD")
+            if not isinstance(customer_id, str) or not customer_id:
+                return None, ErrorResponse(400, "INVALID_FIELD")
             if isinstance(balance, bool) or not isinstance(balance, int):
-                return 400, {"error": "INVALID_FIELD"}
+                return None, ErrorResponse(400, "INVALID_FIELD")
             accounts.append(AccountConfig(account_id, customer_id, balance))
 
         capacity = config_raw.get("hold_capacity_per_hour")
         gap_timeout = config_raw.get("gap_timeout_ms")
-        if isinstance(capacity, bool) or not isinstance(capacity, int):
-            return 400, {"error": "INVALID_FIELD"}
-        if isinstance(gap_timeout, bool) or not isinstance(gap_timeout, int):
-            return 400, {"error": "INVALID_FIELD"}
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
+            return None, ErrorResponse(400, "INVALID_FIELD")
+        if isinstance(gap_timeout, bool) or not isinstance(gap_timeout, int) or gap_timeout < 0:
+            return None, ErrorResponse(400, "INVALID_FIELD")
 
         night_start = _optional_ts(config_raw.get("night_start"))
         night_end = _optional_ts(config_raw.get("night_end"))
+        if config_raw.get("night_start") is not None and night_start is None:
+            return None, ErrorResponse(400, "INVALID_FIELD")
+        if config_raw.get("night_end") is not None and night_end is None:
+            return None, ErrorResponse(400, "INVALID_FIELD")
 
-        state.config = SessionConfig(night_start, night_end, capacity, gap_timeout, accounts)
+        return SessionConfig(night_start, night_end, capacity, gap_timeout, accounts), None
+
+    # -- SESSION_START ---------------------------------------------------------
+
+    def _handle_session_start(
+        self,
+        state: SessionState,
+        raw: Mapping[str, Any],
+        config: SessionConfig,
+    ) -> tuple[int, dict[str, Any]]:
+        seq = raw["seq"]
+        config_raw = raw["config"]
+
+        state.config = config
         state.current_seq = seq
-        for entry in accounts:
+        state.next_seq = seq + 1
+        for entry in config.accounts:
             state.accounts[entry.account_id] = AccountState(
                 account_id=entry.account_id,
                 customer_id=entry.customer_id,
@@ -304,45 +444,66 @@ class NightWatchEngine:
                 self._install_ruleset(state, ruleset_raw)
             except (CompilationError, ValueError):
                 compiled_ok = False
+                # Rule Language §1.8: "After a failed SESSION_START the night exists
+                # with its config and accounts but no rules: every event that reaches
+                # the rule engine gets the ruleset's default."
+                default_raw = ruleset_raw.get("default")
+                if isinstance(default_raw, Mapping):
+                    d_dec = default_raw.get("decision", "APPROVE")
+                    d_rsn = default_raw.get("reason", "NONE")
+                else:
+                    d_dec, d_rsn = "APPROVE", "NONE"
+                if d_dec not in ("APPROVE", "HOLD", "DECLINE"):
+                    d_dec = "APPROVE"
+                if not isinstance(d_rsn, str):
+                    d_rsn = "NONE"
+                state.ruleset = Ruleset(
+                    version=str(ruleset_raw.get("version") or ""),
+                    default_decision=d_dec,
+                    default_reason=d_rsn,
+                    rules=[],
+                )
+                state.compiled_rules = []
+                state.live_keywords = set()
+                state.fact_keywords = []
         else:
             compiled_ok = False
 
-        # The night starts with this event in its history: it is a valid,
-        # non-duplicate event that was processed (Rule Language §1.6).
+        # The night starts with this event in its history (Rule Language §1.6).
         self._record(state, raw, parse_ts(raw["ts"]))
 
         if not compiled_ok:
             # 422 takes its seq's turn (Rule Language §1.8).
-            state.current_seq = max(state.current_seq, seq)
             state.responses[seq] = (422, {"error": "COMPILATION_FAILED"})
             state.payloads[seq] = raw
+            state.cond.notify_all()
             return 422, {"error": "COMPILATION_FAILED"}
 
         response = ACK_RESPONSE
         state.responses[seq] = (200, response.to_body())
         state.payloads[seq] = raw
+        state.cond.notify_all()
         return 200, response.to_body()
 
     # -- RULES_UPDATE ----------------------------------------------------------
 
-    def _handle_rules_update(self, state: SessionState, raw: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _handle_rules_update(
+        self, state: SessionState, raw: Mapping[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
         event_ts = parse_ts(raw["ts"])
+        seq = raw["seq"]
         try:
             self._install_ruleset(state, raw["rules"])
         except (CompilationError, ValueError):
-            # The previous ruleset stays in force, but the event takes its turn.
-            state.current_seq = max(state.current_seq, raw["seq"])
-            state.responses[raw["seq"]] = (422, {"error": "COMPILATION_FAILED"})
-            state.payloads[raw["seq"]] = raw
+            # Rule Language §1.8: previous ruleset stays in force, event takes its turn.
+            state.responses[seq] = (422, {"error": "COMPILATION_FAILED"})
+            state.payloads[seq] = raw
             return 422, {"error": "COMPILATION_FAILED"}
 
         response = ACK_RESPONSE
-        # A RULES_UPDATE is a valid, non-duplicate event, so it joins the
-        # history like every other one (Rule Language §1.6).
         self._record(state, raw, event_ts)
-        state.responses[raw["seq"]] = (200, response.to_body())
-        state.payloads[raw["seq"]] = raw
-        state.current_seq = raw["seq"]
+        state.responses[seq] = (200, response.to_body())
+        state.payloads[seq] = raw
         return 200, response.to_body()
 
     def _install_ruleset(self, state: SessionState, ruleset_raw: Mapping[str, Any]) -> None:
@@ -370,6 +531,8 @@ class NightWatchEngine:
             parsed.append(Rule(rule_id, priority, enabled, text))
 
         default = ruleset_raw.get("default") or {}
+        if not isinstance(default, Mapping):
+            raise CompilationError("default must be an object")
         default_decision = default.get("decision", "APPROVE")
         default_reason = default.get("reason", "NONE")
         if default_decision not in ("APPROVE", "HOLD", "DECLINE"):
@@ -384,7 +547,7 @@ class NightWatchEngine:
             rules=parsed,
         )
 
-        compiled, keywords, reported, ordered = self._compiler.compile_ruleset(ruleset)
+        compiled, keywords, _reported, ordered = self._compiler.compile_ruleset(ruleset)
 
         # Only now, once everything compiled, does the new ruleset go in force.
         state.ruleset = ruleset
@@ -395,7 +558,9 @@ class NightWatchEngine:
 
     # -- every other event -----------------------------------------------------
 
-    def _handle_event(self, state: SessionState, raw: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _handle_event(
+        self, state: SessionState, raw: Mapping[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
         event_type = raw["type"]
         seq = raw["seq"]
 
@@ -403,27 +568,14 @@ class NightWatchEngine:
             return self._handle_rules_update(state, raw)
 
         if event_type == "SESSION_END":
-            state.current_seq = max(state.current_seq, seq)
-            # A SESSION_END is a valid, non-duplicate event, so it joins the
-            # history like every other one (Rule Language §1.6).
             self._record(state, raw, parse_ts(raw["ts"]))
-            state.responses[seq] = (200, ACK_RESPONSE.to_body())
+            body = ACK_RESPONSE.to_body()
+            state.responses[seq] = (200, body)
             state.payloads[seq] = raw
-            return 200, ACK_RESPONSE.to_body()
+            return 200, body
 
         if event_type == "ANALYST_VERDICT":
             return self._handle_analyst_verdict(state, raw)
-
-        # A money event's account must be one of the night's accounts.
-        if event_type in MONEY_IN_TYPES or event_type in MONEY_OUT_TYPES:
-            account_id = raw.get("account_id")
-            if not isinstance(account_id, str) or account_id not in state.accounts:
-                return 400, {"error": "UNKNOWN_ACCOUNT"}
-            if event_type == "TRANSFER" and raw.get("rail") == "INTERNAL":
-                counterparty = raw.get("counterparty") or {}
-                payee = counterparty.get("account_id")
-                if not isinstance(payee, str) or payee not in state.accounts:
-                    return 400, {"error": "UNKNOWN_ACCOUNT"}
 
         event_ts = parse_ts(raw["ts"])
 
@@ -434,7 +586,6 @@ class NightWatchEngine:
         else:
             body = self._decide_non_money(state, raw, event_ts)
 
-        state.current_seq = seq
         state.responses[seq] = (200, body)
         state.payloads[seq] = raw
         return 200, body
@@ -463,7 +614,7 @@ class NightWatchEngine:
             reason_codes=["NONE"],
             matched_rules=[],
             actions=[],
-            balance_after=account.balance,
+            balance_after=account.available,
             explanation=f"Credited {amount} Taka into {account.account_id}.",
         ).to_body()
 
@@ -481,7 +632,7 @@ class NightWatchEngine:
                 reason_codes=["ACCOUNT_FROZEN"],
                 matched_rules=[],
                 actions=[],
-                balance_after=account.balance,
+                balance_after=account.available,
                 explanation=f"{account.account_id} is frozen.",
             ).to_body()
             self._record(state, raw, event_ts)
@@ -494,7 +645,7 @@ class NightWatchEngine:
                 reason_codes=["INSUFFICIENT_FUNDS"],
                 matched_rules=[],
                 actions=[],
-                balance_after=account.balance,
+                balance_after=account.available,
                 explanation=(
                     f"Available balance {account.available} is below the amount {amount}."
                 ),
@@ -506,10 +657,10 @@ class NightWatchEngine:
         facts = compute_facts(raw, event_ts, state, state.live_keywords)
         context = FactContext(facts)
 
-        decision = "APPROVE"
+        decision: Optional[str] = None
         reason_codes: list[str] = []
         matched_rules: list[str] = []
-        actions: list[dict[str, Any]] = []
+        freeze_requested = False
         explanation_parts: list[str] = []
 
         for rule in state.compiled_rules:
@@ -517,56 +668,65 @@ class NightWatchEngine:
                 continue
 
             matched_rules.append(rule.id)
-            if rule.then_reason:
-                reason_codes.append(rule.then_reason)
+            if rule.then_reason and rule.then_reason != "NONE":
+                if rule.then_reason not in reason_codes:
+                    reason_codes.append(rule.then_reason)
             explanation_parts.append(
                 f"{rule.then_decision} by {rule.id} ({rule.then_reason})"
             )
 
-            # A later rule may override the decision.
-            decision = rule.then_decision
+            if decision is None or _DECISION_SEVERITY[rule.then_decision] > _DECISION_SEVERITY[decision]:
+                decision = rule.then_decision
 
             if rule.then_decision == "DECLINE" and rule.then_freeze:
-                actions = [{"type": "FREEZE", "account_id": account.account_id}]
+                freeze_requested = True
 
             if rule.stop:
                 break
 
-        if not matched_rules and state.ruleset is not None:
-            # No rule matched: use the ruleset's default.
-            decision = state.ruleset.default_decision
-            reason_codes = [state.ruleset.default_reason]
+        if not matched_rules:
+            if state.ruleset is not None:
+                decision = state.ruleset.default_decision
+                reason_codes = [state.ruleset.default_reason]
+            else:
+                decision = "APPROVE"
+                reason_codes = ["NONE"]
+        elif decision is None:
+            decision = "APPROVE"
+
+        if not reason_codes:
+            reason_codes = ["NONE"]
 
         # Step 5: hold capacity.
+        dhaka_ts = event_ts.astimezone(DHAKA_TZ)
+        hour_key = (dhaka_ts.date(), dhaka_ts.hour)
         if decision == "HOLD":
-            hour = event_ts.astimezone(DHAKA_TZ).hour
             capacity = state.config.hold_capacity_per_hour if state.config else 0
-            if not state.take_hold_capacity(hour, capacity):
+            if not state.take_hold_capacity(hour_key, capacity):
                 decision = "APPROVE"
                 reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
 
-        # Step 6: freeze.
-        if decision == "DECLINE" and actions:
+        # Step 6: freeze (Problem Statement §10.2, step 6).
+        if decision == "DECLINE" and freeze_requested:
+            actions: list[dict[str, Any]] = [
+                {"type": "FREEZE", "account_id": account.account_id}
+            ]
             account.frozen = True
+        else:
+            actions = []
 
         # Step 7: apply and store.
-        balance_after = account.balance
         if decision == "APPROVE":
             account.balance -= amount
-            balance_after = account.balance
         elif decision == "HOLD":
-            # A hold reserves the amount, which lowers the available balance
-            # until an analyst decides (Problem Statement §10.1).
             account.reserved += amount
-            balance_after = account.available
-            # The hold stays open until an analyst resolves it (§10.4).
             counterparty = raw.get("counterparty") or {}
             payee = counterparty.get("account_id")
             state.holds[raw["seq"]] = Hold(
                 ref_seq=raw["seq"],
                 account_id=account.account_id,
                 amount=amount,
-                hour=event_ts.astimezone(DHAKA_TZ).hour,
+                hour=dhaka_ts.hour,
                 rail=raw.get("rail"),
                 counterparty_account_id=payee if isinstance(payee, str) else None,
             )
@@ -577,6 +737,9 @@ class NightWatchEngine:
             if isinstance(payee, str) and payee in state.accounts:
                 state.accounts[payee].balance += amount
 
+        # Problem Statement §8.2: balance_after is always the available balance.
+        balance_after = account.available
+
         self._record(state, raw, event_ts)
 
         explanation = self._explain(
@@ -586,7 +749,7 @@ class NightWatchEngine:
 
         return Response(
             decision=decision,
-            reason_codes=reason_codes or ["NONE"],
+            reason_codes=reason_codes,
             matched_rules=matched_rules,
             actions=actions,
             balance_after=balance_after,
@@ -637,30 +800,27 @@ class NightWatchEngine:
                 if account is not None:
                     account.reserved -= hold.amount
                     if verdict == "LEGIT":
-                        # The reservation becomes a final debit.
                         account.balance -= hold.amount
-                        # An approved INTERNAL transfer credits the receiving
-                        # account; a held one credits it only if an analyst
-                        # later says LEGIT (Problem Statement §10.1).
                         if hold.rail == "INTERNAL" and hold.counterparty_account_id:
                             receiver = state.accounts.get(hold.counterparty_account_id)
                             if receiver is not None:
                                 receiver.balance += hold.amount
                     hold.resolved = True
 
-                if verdict == "FRAUD":
-                    # The payee of that transfer is a fraudster from now on.
-                    event = state.payloads.get(ref_seq)
-                    if isinstance(event, Mapping) and event.get("type") == "TRANSFER":
-                        counterparty = event.get("counterparty") or {}
-                        payee = counterparty.get("account_id")
-                        source = state.accounts.get(event.get("account_id") or "")
-                        if isinstance(payee, str) and source is not None:
-                            source.confirmed_fraud_payees.add(payee)
+            # Problem Statement §10.4: "A FRAUD verdict on a TRANSFER also tells
+            # you that its payee (counterparty.account_id) is a fraudster,
+            # whatever you decided about that transfer. From then on,
+            # counterparty.confirmed_fraud is true for every transfer to that payee."
+            if verdict == "FRAUD":
+                event = state.payloads.get(ref_seq)
+                if isinstance(event, Mapping) and event.get("type") == "TRANSFER":
+                    counterparty = event.get("counterparty") or {}
+                    payee = counterparty.get("account_id")
+                    if isinstance(payee, str) and payee:
+                        state.confirmed_fraud_payees.add(payee)
 
         event_ts = parse_ts(raw["ts"])
         self._record(state, raw, event_ts)
-        state.current_seq = seq
         body = ACK_RESPONSE.to_body()
         state.responses[seq] = (200, body)
         state.payloads[seq] = raw
@@ -668,12 +828,10 @@ class NightWatchEngine:
 
     # -- history ---------------------------------------------------------------
 
-    def _record(self, state: SessionState, raw: Mapping[str, Any], event_ts: dt.datetime) -> None:
-        """Add an event to the night's history.
-
-        Rule Language §1.6: history is every valid, non-duplicate event already
-        processed in this night, in seq order, whatever decision it got.
-        """
+    def _record(
+        self, state: SessionState, raw: Mapping[str, Any], event_ts: dt.datetime
+    ) -> None:
+        """Add an event to the night's history (Rule Language §1.6)."""
         state.add_history(
             HistoryEntry(
                 seq=raw["seq"],
@@ -687,7 +845,6 @@ class NightWatchEngine:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
 
 #: The fields each event type requires (Problem Statement §7.3).
 _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
@@ -709,17 +866,28 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+#: Required non-empty string fields per event type.
+_STRING_FIELDS: dict[str, tuple[str, ...]] = {
+    "BILL_PAY": ("account_id", "biller_category"),
+    "CARD_TXN": ("account_id", "card_id"),
+    "DEVICE_CHANGE": ("old_device_id", "new_device_id"),
+    "LOGIN": ("device_id", "geo"),
+    "MFS_CASHOUT": ("account_id", "agent_id", "geo"),
+    "PASSWORD_RESET": ("device_id", "method"),
+    "REMITTANCE_IN": ("account_id", "source_country"),
+    "SALARY_CREDIT": ("account_id", "source"),
+    "TRANSFER": ("account_id", "device_id", "geo"),
+}
 
-def _same_payload(stored: Optional[Mapping[str, Any]], incoming: Mapping[str, Any]) -> bool:
+
+def _same_payload(
+    stored: Optional[Mapping[str, Any]], incoming: Mapping[str, Any]
+) -> bool:
     """Is this the same event we already answered?
 
-    The grader sends a duplicate with the same seq and the same payload. The
-    comparison is on the fields the document lists for the event's type, plus
-    the envelope - the fields the document does not list may appear on any
-    event and are to be ignored (Problem Statement §7.2).
-
-    `received_at` is left out: it is when the server received the event, and a
-    duplicate may be delivered later than the first copy.
+    Compares the envelope (excluding `received_at`) and all documented fields
+    for the event's type, including optional `memo` when applicable, ignoring
+    undocumented extra fields (Problem Statement §7.2).
     """
     if stored is None:
         return False
@@ -727,17 +895,12 @@ def _same_payload(stored: Optional[Mapping[str, Any]], incoming: Mapping[str, An
 
 
 def _comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """The part of an event that identifies it."""
+    """The documented part of an event that identifies it."""
     event_type = raw.get("type")
     keys = ["session_id", "seq", "type", "ts"]
     keys.extend(_REQUIRED_FIELDS.get(event_type, ()))
-    if event_type == "SESSION_START":
-        # The config of a night is fixed; the rules inside it may be rewritten
-        # by a later RULES_UPDATE, but a SESSION_START's own rules are part of
-        # its payload.
-        config = raw.get("config")
-        if isinstance(config, Mapping):
-            keys.extend(key for key in config if key not in ("rules",))
+    if event_type in ("TRANSFER", "MFS_CASHOUT"):
+        keys.append("memo")
     return {key: raw.get(key) for key in keys}
 
 
@@ -750,9 +913,8 @@ def _optional_ts(value: Any) -> Optional[dt.datetime]:
         return None
 
 
-def _now() -> dt.datetime:
-    """The current time, used to measure the gap timeout."""
-    return dt.datetime.now(dt.timezone.utc)
+def _monotonic() -> float:
+    return time.monotonic()
 
 
 def _render_fact(value: Any) -> str:

@@ -8,6 +8,7 @@ at all. The service must not wait for ever for a lost event.
 from __future__ import annotations
 
 import copy
+import threading
 import time
 import unittest
 
@@ -39,11 +40,36 @@ class TestGapBuffer(unittest.TestCase):
 
 
 class TestOutOfOrderDelivery(unittest.TestCase):
-    """The engine handles events that do not arrive in order."""
+    """The engine reorders concurrent out-of-order waves in strict seq order."""
 
     def setUp(self) -> None:
         self.engine = NightWatchEngine()
-        self.engine.handle(fixtures.session_start())
+        cfg = copy.deepcopy(fixtures.CONFIG)
+        cfg["gap_timeout_ms"] = 400
+        self.engine.handle(fixtures.session_start(config=cfg))
+
+    def _deliver_concurrently(
+        self, staggered: list[tuple[float, dict]]
+    ) -> dict[int, tuple[int, dict]]:
+        results: dict[int, tuple[int, dict]] = {}
+        lock = threading.Lock()
+
+        def worker(delay: float, ev: dict) -> None:
+            if delay > 0:
+                time.sleep(delay)
+            res = self.engine.handle(ev)
+            with lock:
+                results[ev["seq"]] = res
+
+        threads = [
+            threading.Thread(target=worker, args=(delay, ev))
+            for delay, ev in staggered
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        return results
 
     def test_a_later_seq_arriving_first_is_still_answered(self) -> None:
         status, body = self.engine.handle(
@@ -54,29 +80,38 @@ class TestOutOfOrderDelivery(unittest.TestCase):
         self.assertEqual(body["balance_after"], 65000)
 
     def test_an_earlier_seq_arriving_later_is_still_answered(self) -> None:
-        """The seq 3 login arrives after the seq 4 SIM swap."""
-        self.engine.handle(fixtures.sim_swap(4, "2026-12-10T23:05:00+06:00"))
-        status, body = self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
-        self.assertEqual(status, 200)
-        self.assertEqual(body["decision"], "ACK")
+        """Seq 4 SIM_SWAP arrives before seq 3 LOGIN within the gap timeout."""
+        self.engine.handle(fixtures.login(2, "2026-12-10T23:01:00+06:00"))
+        results = self._deliver_concurrently([
+            (0.0, fixtures.sim_swap(4, "2026-12-10T23:05:00+06:00")),
+            (0.05, fixtures.login(3, "2026-12-10T23:03:00+06:00")),
+        ])
+        self.assertEqual(results[3][0], 200)
+        self.assertEqual(results[3][1]["decision"], "ACK")
+        self.assertEqual(results[4][0], 200)
+        self.assertEqual(results[4][1]["decision"], "ACK")
 
     def test_the_history_is_kept_in_seq_order(self) -> None:
-        self.engine.handle(fixtures.sim_swap(4, "2026-12-10T23:05:00+06:00"))
-        self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
-        self.engine.handle(fixtures.login(2, "2026-12-10T23:01:00+06:00"))
+        results = self._deliver_concurrently([
+            (0.0, fixtures.sim_swap(4, "2026-12-10T23:05:00+06:00")),
+            (0.04, fixtures.login(3, "2026-12-10T23:03:00+06:00")),
+            (0.08, fixtures.login(2, "2026-12-10T23:01:00+06:00")),
+        ])
+        for seq in (2, 3, 4):
+            self.assertEqual(results[seq][0], 200)
         state = self.engine.session("S-001")
         self.assertEqual([entry.seq for entry in state.sorted_history()], [1, 2, 3, 4])
 
     def test_a_feature_sees_an_event_that_arrived_late(self) -> None:
-        """A late login still counts, because the window is on the event time."""
-        self.engine.handle(fixtures.sim_swap(4, "2026-12-10T23:05:00+06:00"))
-        self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
-
-        status, body = self.engine.handle(
-            fixtures.transfer(5, "2026-12-10T23:20:00+06:00", amount=15000)
-        )
-        # The ruleset of R-1 does not read failed logins, so the facts are the
-        # ones R-ATO-02 reads.
+        """Seq 3 TRANSFER arrives before seq 2 SIM_SWAP; it waits and sees the SIM swap."""
+        results = self._deliver_concurrently([
+            (0.0, fixtures.transfer(3, "2026-12-10T23:20:00+06:00", amount=60000)),
+            (0.05, fixtures.sim_swap(2, "2026-12-10T23:05:00+06:00")),
+        ])
+        self.assertEqual(results[2][0], 200)
+        status, body = results[3]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["decision"], "DECLINE")
         self.assertEqual(body["facts"]["f.mins_since_sim_swap"], 15)
 
 
@@ -85,45 +120,46 @@ class TestLostEvents(unittest.TestCase):
 
     def setUp(self) -> None:
         self.engine = NightWatchEngine()
-        self.engine.handle(fixtures.session_start())
+        cfg = copy.deepcopy(fixtures.CONFIG)
+        cfg["gap_timeout_ms"] = 250
+        self.engine.handle(fixtures.session_start(config=cfg))
 
     def test_a_lost_event_does_not_stall_the_night(self) -> None:
-        """Seq 2 never arrives; seq 3 does, and it is answered."""
+        """Seq 2 never arrives; seq 3 waits out gap_timeout_ms and is answered."""
         status, body = self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
         self.assertEqual(status, 200)
         self.assertEqual(body["decision"], "ACK")
 
     def test_a_late_copy_of_a_lost_event_is_stale(self) -> None:
-        """The spec says a late copy arrives at least 4 s after the slot was
-        given up. Once the slot is given up, the late copy is stale."""
-        # Seq 2 never arrives; seq 3 does, and the night starts waiting for
-        # the slot of seq 2 at that moment.
+        """Once seq 3 gives up seq 2's slot, a late copy of seq 2 is 409 STALE_SEQ."""
         self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
-        # The gap timeout is 1500 ms; wait it out so the slot is given up.
-        time.sleep(1.7)
-
         status, body = self.engine.handle(fixtures.login(2, "2026-12-10T23:01:00+06:00"))
         self.assertEqual(status, 409)
         self.assertEqual(body, {"error": "STALE_SEQ"})
 
     def test_a_late_copy_of_a_lost_event_is_stale_after_the_slot_is_skipped(self) -> None:
-        """The slot is given up once the wait runs out, and the skip is
-        remembered: a late copy is stale even much later."""
+        """The skip is remembered even after later events arrive."""
         self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
-        time.sleep(1.7)
-        # Another event arrives after the wait ran out: the night gives up
-        # the slot of seq 2 for good.
         self.engine.handle(fixtures.login(4, "2026-12-10T23:04:00+06:00"))
-
         status, body = self.engine.handle(fixtures.login(2, "2026-12-10T23:01:00+06:00"))
         self.assertEqual(status, 409)
         self.assertEqual(body, {"error": "STALE_SEQ"})
 
     def test_an_event_that_was_never_skipped_is_not_stale(self) -> None:
-        """A seq that arrived early is not stale when it turns up late."""
-        self.engine.handle(fixtures.login(4, "2026-12-10T23:04:00+06:00"))
-        status, body = self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
+        """A seq arriving within gap_timeout_ms is processed in order, not stale."""
+        self.engine.handle(fixtures.login(2, "2026-12-10T23:01:00+06:00"))
+        results: dict[int, tuple[int, dict]] = {}
+
+        def send_later() -> None:
+            results[4] = self.engine.handle(fixtures.login(4, "2026-12-10T23:04:00+06:00"))
+
+        t = threading.Thread(target=send_later)
+        t.start()
+        time.sleep(0.04)
+        status, _ = self.engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
+        t.join(timeout=3)
         self.assertEqual(status, 200)
+        self.assertEqual(results[4][0], 200)
 
 
 class TestDuplicates(unittest.TestCase):
@@ -228,7 +264,7 @@ class TestAnalystVerdicts(unittest.TestCase):
         self.open_a_hold()
         self.engine.handle(self.verdict(7, "2026-12-10T23:30:00+06:00", 6, "FRAUD"))
         state = self.engine.session("S-001")
-        self.assertIn("X-771", state.accounts["A-113"].confirmed_fraud_payees)
+        self.assertIn("X-771", state.confirmed_fraud_payees)
 
     def test_a_verdict_on_an_event_that_was_not_a_hold_has_no_money_effect(self) -> None:
         status, body = self.engine.handle(
