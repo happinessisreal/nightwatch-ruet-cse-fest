@@ -29,8 +29,6 @@ python -m nightwatch.cli problem_set/Night_Watch_Night_0.json
 python -m unittest discover -t . -s tests
 ```
 
-On Windows the interpreter on this machine is at
-`C:\Users\LENOVO\AppData\Local\Python\bin\python.exe` (3.15.2).
 
 ## Configuration
 
