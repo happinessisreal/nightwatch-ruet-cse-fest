@@ -23,12 +23,14 @@ the full keyword table of §2:
 
 from __future__ import annotations
 
+import concurrent.futures
 import re
+import time
 from typing import Any, Optional
 
 from ..keywords import BUILTIN_FACTS, FEATURES
 from ..models import CompiledRule, Rule
-from .llm_fallback import compile_with_deepseek
+from .llm_fallback import compile_with_deepseek, deepseek_enabled
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -191,8 +193,7 @@ def normalise(text: str) -> str:
 
 
 def _extract_quotes(text: str) -> tuple[str, list[str]]:
-    """Extract double-quoted strings verbatim before lowercasing prose."""
-    folded = _fold_smart(text)
+    """Extract double-quoted strings verbatim before folding/lowercasing prose."""
     strings: list[str] = []
 
     def _repl(match: re.Match[str]) -> str:
@@ -202,8 +203,15 @@ def _extract_quotes(text: str) -> tuple[str, list[str]]:
         strings.append(unescaped)
         return f" __STR_{idx}__ "
 
-    masked = _QUOTED_RE.sub(_repl, folded)
-    prose = re.sub(r"\s+", " ", masked.lower()).strip()
+    # First extract ASCII double-quoted literals verbatim so internal smart
+    # punctuation (em-dashes, curly apostrophes, NBSP, etc.) is never mutated.
+    masked = _QUOTED_RE.sub(_repl, text)
+    # Fold smart punctuation only in the non-quoted prose outside literals.
+    folded_prose = _fold_smart(masked)
+    # If the prose used curly double quotes as string delimiters, extract those too.
+    if '"' in folded_prose:
+        folded_prose = _QUOTED_RE.sub(_repl, folded_prose)
+    prose = re.sub(r"\s+", " ", folded_prose.lower()).strip()
     return prose, strings
 
 
@@ -354,7 +362,7 @@ def _protect_atomic_phrases(prose: str) -> str:
 
 _OUTCOME_CLAUSE_RE = re.compile(
     r"(?:\b(?:then|otherwise)\s+)?"
-    r"\b(?:approve|hold|decline)\s+it\b"
+    r"\b(?:approve|hold|decline)\s+(?:it|this|the\s+(?:event|transaction|transfer|payment|cash-?out))\b"
     r"[^.;]*?"
     r"(?:account takeover|mule activity|social engineering scam|card testing|dormant reactivation|no fraud reason)"
     r"(?:\s*(?:,?\s*and\s+|,\s*)?freeze\s+the\s+account)?"
@@ -416,8 +424,12 @@ def _extract_outcome_and_condition(prose: str) -> tuple[dict[str, Any], str]:
             # Both sides non-empty: pick the longer / condition-bearing side.
             cond = (before + " " + after).strip()
 
-    # Clean leading "if " / "when " / "whenever " / "for "
-    cond = re.sub(r"^(?:if|when|whenever)\s+", "", cond).strip(" ,.;")
+    # Clean leading "if " / "when " / "whenever " / "this applies when "
+    cond = re.sub(
+        r"^(?:(?:this|it)\s+(?:applies|happens|triggers|fires|matches)\s+)?(?:if|when|whenever)\s+",
+        "",
+        cond,
+    ).strip(" ,.;")
     cond = re.sub(r"\s*,?\s*\bthen\s*$", "", cond).strip(" ,.;")
     return outcome, cond
 
@@ -503,7 +515,11 @@ def _strip_outer_parens(expr: str) -> str:
     return expr[1:-1].strip()
 
 
-def _split_top_level(expr: str, mode: Optional[str] = None) -> tuple[Optional[str], list[str]]:
+def _split_top_level(
+    expr: str,
+    mode: Optional[str] = None,
+    comma_only: bool = False,
+) -> tuple[Optional[str], list[str]]:
     """Find depth-0 boolean split points in `expr`.
 
     Tracks nested parentheses, `both ... and ...`, `either ... or ...`, and
@@ -611,6 +627,11 @@ def _split_top_level(expr: str, mode: Optional[str] = None) -> tuple[Optional[st
         return None, [expr]
 
     # Auto mode: explicit `and` vs `or` at depth 0 (never bare mixed per §1.7)
+    if comma_only:
+        and_splits = [c for c in and_splits if expr[c[0]] == ","]
+        or_splits = [c for c in or_splits if expr[c[0]] == ","]
+        if semi_splits and not and_splits and not or_splits:
+            return None, [expr]
     if and_splits and not or_splits:
         parts = _slice(and_splits)
         if len(parts) >= 2:
@@ -663,18 +684,22 @@ def _parse_expr(expr: str, strings: list[str], lists: list[list[Any]]) -> dict[s
         return {"any": [_parse_expr(p, strings, lists) for p in parts]}
 
     # 3. Check top-level splits BEFORE stripping `not` / `both` / `either`,
-    #    so `"either A or B, and C"` splits at `, and ` and `"it is not the case that A, and B"` splits at `, and `!
+    #    EXCEPT when `expr` starts with `it is not the case that ...`: in that
+    #    case only comma/semicolon outer joiners split outside the `not`, while
+    #    bare `"it is not the case that A and B"` keeps `not` over `A and B`!
+    m_not = _NOT_PREFIX_RE.match(expr)
+    if m_not:
+        op, parts = _split_top_level(expr, mode=None, comma_only=True)
+        if op is not None and len(parts) >= 2:
+            return {op: [_parse_expr(p, strings, lists) for p in parts]}
+        inner = expr[m_not.end():].strip()
+        return {"not": _parse_expr(inner, strings, lists)}
+
     op, parts = _split_top_level(expr, mode=None)
     if op is not None and len(parts) >= 2:
         return {op: [_parse_expr(p, strings, lists) for p in parts]}
 
-    # 4. Prefix `not`: "it is not the case that <EXPR>"
-    m_not = _NOT_PREFIX_RE.match(expr)
-    if m_not:
-        inner = expr[m_not.end():].strip()
-        return {"not": _parse_expr(inner, strings, lists)}
-
-    # 5. Prefix `both <A> and <B>`
+    # 4. Prefix `both <A> and <B>`
     if re.match(r"^both\s+(?!of\b)", expr):
         body = re.sub(r"^both\s+", "", expr, count=1).strip()
         op2, parts2 = _split_top_level(body, mode="all")
@@ -697,11 +722,17 @@ def _parse_expr(expr: str, strings: list[str], lists: list[list[Any]]) -> dict[s
 # ---------------------------------------------------------------------------
 
 _WINDOW_RE = re.compile(
-    r"\bin\s+the\s+(?:last\s+|past\s+)?(\d+)\s*minutes?\s*(?:before(?:\s+this\s+(?:event|one|transfer|payment|cash-?out|login))?)?"
+    r"\b(?:in|over|during|for)\s+the\s+(?:last\s+|past\s+)?(\d+)\s*minutes?\s*(?:before(?:\s+this\s+(?:event|one|transfer|payment|cash-?out|login))?)?"
+)
+
+_EXCLUDES_CURRENT_RE = re.compile(
+    r"\b(?:(?:not\s+including|excluding)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
+    r"|(?:the\s+)?(?:current|this)\s+(?:event|one|payment|transfer|cash-?out)\s+does\s+not\s+count)\b"
 )
 
 _INCLUDES_CURRENT_RE = re.compile(
-    r"\b(?:including\s+this(?:\s+(?:one|event|payment|transfer|cash-?out))?|current\s+event\s+also\s+counts)\b"
+    r"\b(?:(?:also\s+)?(?:including|counting)\s+(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
+    r"|(?:the\s+)?(?:current|this)\s+(?:event|one|payment|transfer|cash-?out)\s+also\s+counts(?:\s+if\s+it\s+qualifies)?)\b"
 )
 
 
@@ -900,27 +931,36 @@ def _resolve_feature_keyword(
     """
     # --- A. "minutes since" (no window) ---
     if window is None:
-        if re.search(r"\bsim\b.*(?:swap|replaced)|(?:swap|replaced).*\bsim\b", clause):
-            return "f.mins_since_sim_swap"
-        if re.search(r"\bdevice\s+change\b", clause) and not re.search(r"\bnew\s+device\b", clause):
-            return "f.mins_since_device_change"
-        if re.search(r"\bpassword\s+reset\b", clause) and not re.search(r"\bmethod\b", clause):
-            return "f.mins_since_reset"
-        if re.search(r"\b(?:failed|unsuccessful)\s+login\b", clause) and re.search(
-            r"\b(?:minutes?\s+ago|minutes?\s+since|latest|most\s+recent|last)\b", clause
-        ):
-            return "f.mins_since_fail"
-        if re.search(r"\bsuccessful\s+login\b", clause) and re.search(
-            r"\b(?:minutes?\s+ago|minutes?\s+since|latest|most\s+recent|last)\b", clause
-        ):
-            return "f.mins_since_login"
-        if re.search(r"\b(?:minutes?\s+ago|minutes?\s+since)\b", clause) and (
-            "__out_kinds__" in clause or re.search(r"\boutgoing\s+payment", clause)
-        ):
-            return "f.mins_since_out"
+        is_event_type_clause = bool(re.search(r"\bevent(?:'s)?\s+type\b", clause))
+        if not is_event_type_clause:
+            if re.search(r"\bsim\b.*(?:swap|replaced)|(?:swap|replaced).*\bsim\b", clause):
+                return "f.mins_since_sim_swap"
+            if re.search(r"\bdevice\s+change\b", clause) and not re.search(
+                r"\b(?:new\s+device|old\s+device|device\s+(?:before|after))\b", clause
+            ):
+                return "f.mins_since_device_change"
+            if re.search(r"\bpassword\s+reset\b", clause) and not re.search(r"\bmethod\b", clause):
+                return "f.mins_since_reset"
+            if re.search(
+                r"\b(?:(?:failed|unsuccessful)\s+login|failed\s+to\s+log\s*in)\b", clause
+            ) and re.search(
+                r"\b(?:minutes?\s+ago|minutes?\s+since|latest|most\s+recent|last|previous)\b", clause
+            ):
+                return "f.mins_since_fail"
+            if re.search(
+                r"\b(?:successful\s+login|logged\s+in\s+successfully|login\s+that\s+(?:worked|succeeded))\b",
+                clause,
+            ) and re.search(
+                r"\b(?:minutes?\s+ago|minutes?\s+since|latest|most\s+recent|last|previous)\b", clause
+            ):
+                return "f.mins_since_login"
+            if re.search(r"\b(?:minutes?\s+ago|minutes?\s+since)\b", clause) and (
+                "__out_kinds__" in clause or re.search(r"\boutgoing\s+payment", clause)
+            ):
+                return "f.mins_since_out"
 
         # --- B. "latest earlier" (no window) ---
-        if re.search(r"\b(?:latest|most\s+recent|last)\b", clause):
+        if re.search(r"\b(?:latest|most\s+recent|last|previous)\b", clause):
             if re.search(r"\bmemo\b", clause):
                 if "__tr_mfs__" in clause or (
                     re.search(r"\btransfer", clause) and re.search(r"\bcash-?out", clause)
@@ -952,12 +992,12 @@ def _resolve_feature_keyword(
         ):
             return "f.devices_60m" if window == 60 else f"unknown.f_devices_{window}m"
         if re.search(
-            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:customer\.id|people|customers?|persons?)\b",
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:customer\.id|people|customers?|persons?|users?)\b",
             clause,
         ):
             return "f.dev_people_60m" if window == 60 else f"unknown.f_dev_people_{window}m"
         if re.search(
-            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:account_id|senders?|payers?|accounts?)\b",
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:account_id|senders?|payers?|(?:sending\s+)?accounts?)\b",
             clause,
         ):
             if window == 15:
@@ -997,7 +1037,7 @@ def _resolve_feature_keyword(
             return "f.cust_amt_60m" if window == 60 else f"unknown.f_cust_amt_{window}m"
         if re.search(r"\btransfer", clause) and (
             has_new_payee_filter
-            or re.search(r"\b(?:never\s+paid|first[- ]seen|new\s+payee|missing\s+or\s+null)\b", clause)
+            or re.search(r"\b(?:never\s+paid|first[- ]seen|new\s+payees?|missing\s+or\s+null)\b", clause)
         ):
             return "f.out_new_sum_90m" if window == 90 else f"unknown.f_out_new_sum_{window}m"
         if "__out_kinds__" in clause or re.search(r"\boutgoing\s+payment", clause):
@@ -1091,8 +1131,15 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         window = int(wm.group(1))
         work = (work[:wm.start()] + " " + work[wm.end():]).strip()
 
-    includes_current = bool(_INCLUDES_CURRENT_RE.search(work))
-    if includes_current:
+    # Strip explicit exclusions BEFORE checking inclusions so "not including this one"
+    # never false-positives as `includes_current=True`.
+    excludes_current = bool(_EXCLUDES_CURRENT_RE.search(work))
+    if excludes_current:
+        work = _EXCLUDES_CURRENT_RE.sub(" ", work).strip()
+
+    includes_current = False
+    if not excludes_current and _INCLUDES_CURRENT_RE.search(work):
+        includes_current = True
         work = _INCLUDES_CURRENT_RE.sub(" ", work).strip()
 
     # Detect and strip inline feature filter clauses so their numbers/operators aren't mistaken for leaf operators!
@@ -1104,6 +1151,7 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         small_re = re.compile(
             r"(?:whose\s+(?:event\.)?amount\s+is\s+(?:at\s+most|no\s+more\s+than)\s+100(?:\s*taka)?"
             r"|whose\s+(?:event\.)?amount\s+is\s+100(?:\s*taka)?\s+or\s+less"
+            r"|with\s+(?:an\s+)?amount\s+of\s+(?:(?:at\s+most|no\s+more\s+than)\s+100(?:\s*taka)?|100(?:\s*taka)?\s+or\s+less)"
             r"|of\s+(?:at\s+most|no\s+more\s+than)\s+100(?:\s*taka)?"
             r"|of\s+100(?:\s*taka)?\s+or\s+less)"
         )
@@ -1116,6 +1164,7 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
     ):
         big_re = re.compile(
             r"(?:whose\s+(?:event\.)?amount\s+is\s+(?:at\s+least\s+10000(?:\s*taka)?|10000(?:\s*taka)?\s+or\s+more)"
+            r"|with\s+(?:an\s+)?amount\s+of\s+(?:at\s+least\s+10000(?:\s*taka)?|10000(?:\s*taka)?\s+or\s+more)"
             r"|of\s+(?:at\s+least\s+10000(?:\s*taka)?|10000(?:\s*taka)?\s+or\s+more))"
         )
         if big_re.search(work):
@@ -1167,6 +1216,11 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
 
     # 2d. counterparty.is_new
+    if op is None and re.search(
+        r"\b(?:payee\s+is\s+not\s+(?:a\s+)?new|not\s+a\s+new\s+payee|(?:customer|they)\s+has\s+(?:already\s+)?paid\s+(?:this|the)\s+payee\s+before)\b",
+        work,
+    ):
+        return {"fact": "counterparty.is_new", "op": "eq", "value": False}
     if re.search(
         r"\b(?:never\s+paid\s+before|whether\s+the\s+payee\s+is\s+new|payee\s+is\s+new|new\s+payee|has\s+never\s+been\s+paid\s+before)\b",
         work,
@@ -1183,6 +1237,11 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
 
     # 2f. txn.geo_is_home
     if re.search(
+        r"\b(?:outside|is\s+not(?:\s+(?:in|at|from))?|not\s+in|different\s+from|differs\s+from)\s+(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)",
+        work,
+    ):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
+    if re.search(
         r"\b(?:geo|place|city|district|location)\s+(?:is|equals|matches)\s+(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)"
         r"|(?:made|sent|done|happened)\s+(?:in|at|from)\s+(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)"
         r"|whether\s+the\s+(?:geo|place|city|district)\s+is\s+(?:the\s+)?customer'?s?\s+home",
@@ -1191,11 +1250,6 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         if op is not None:
             return {"fact": "txn.geo_is_home", "op": op, "value": val}
         return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
-    if re.search(
-        r"\b(?:outside|not\s+in|different\s+from|differs\s+from)\s+(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)",
-        work,
-    ):
-        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
 
     # 2g. txn.hour
     if re.search(r"\b(?:dhaka\s+hour|hour\s+in\s+dhaka|clock\s+in\s+dhaka|\bhour\b)", subj) and not re.search(
@@ -1213,7 +1267,11 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
 
     # --- Event fields (all 36) ---
     # Customer fields
-    if re.search(r"\baccount\s+age\b|\baccount\s+was\s+opened\b|\baccount\s+is\b.*\bdays?\s+old\b", work):
+    if re.search(
+        r"\baccount\s+age\b|\baccount\s+was\s+opened\b|\baccount\s+(?:has\s+been|is)\s+open\b"
+        r"|\baccount\s+is\b.*\bdays?\s+old\b|\bopen\s+for\b.*\bdays?\b",
+        work,
+    ):
         if op is None:
             raise CompilationError(f"missing boundary for account_age_days: {orig}")
         return {"fact": "event.customer.account_age_days", "op": op, "value": val}
@@ -1348,7 +1406,10 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         if op is not None:
             return {"fact": "event.success", "op": op, "value": val}
         return {"fact": "event.success", "op": "eq", "value": True}
-    if re.search(r"\bevent(?:'s)?\s+type\b|\b(?:it(?:'s|\s+is)|the\s+event\s+is)\s+(?:a|an)\s+", work):
+    if re.search(
+        r"\bevent(?:'s)?\s+type\b|\b(?:it(?:'s|\s+is)|this(?:\s+event)?\s+is|the\s+(?:event|transaction)\s+is)\s+(?:a|an)\s+",
+        work,
+    ):
         res = _resolve_enum_leaf(work, "event.type", op, val)
         if res:
             return res
@@ -1370,36 +1431,55 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
 # ---------------------------------------------------------------------------
 
 
+def _has_unknown_keyword(condition: Any) -> bool:
+    """True when any leaf in `condition` fell back to an `unknown.*` placeholder."""
+    return any(kw.startswith("unknown.") for kw in collect_keywords(condition))
+
+
 class RuleCompiler:
     """Turns one rule's English into a `CompiledRule`."""
 
-    def compile(self, rule: Rule) -> CompiledRule:
+    def compile_deterministic(self, rule: Rule) -> CompiledRule:
+        """Compile a rule using only the deterministic rule compiler."""
+        prose, strings = _extract_quotes(rule.text)
+        outcome, cond_prose = _extract_outcome_and_condition(prose)
+        if not cond_prose:
+            raise CompilationError("no condition found in rule text")
+        cond_prose = _protect_atomic_phrases(cond_prose)
+        cond_prose, lists = _protect_value_lists(cond_prose, strings)
+        condition = _parse_expr(cond_prose, strings, lists)
+        return CompiledRule(
+            id=rule.id,
+            priority=rule.priority,
+            enabled=rule.enabled,
+            when=condition,
+            then_decision=outcome["decision"],
+            then_reason=outcome["reason"],
+            then_freeze=outcome["freeze"],
+            stop=outcome["stop"],
+        )
+
+    def compile(self, rule: Rule, timeout: Optional[float] = None) -> CompiledRule:
         try:
-            prose, strings = _extract_quotes(rule.text)
-            outcome, cond_prose = _extract_outcome_and_condition(prose)
-            if not cond_prose:
-                raise CompilationError("no condition found in rule text")
-            cond_prose = _protect_atomic_phrases(cond_prose)
-            cond_prose, lists = _protect_value_lists(cond_prose, strings)
-            condition = _parse_expr(cond_prose, strings, lists)
-            return CompiledRule(
-                id=rule.id,
-                priority=rule.priority,
-                enabled=rule.enabled,
-                when=condition,
-                then_decision=outcome["decision"],
-                then_reason=outcome["reason"],
-                then_freeze=outcome["freeze"],
-                stop=outcome["stop"],
-            )
+            compiled = self.compile_deterministic(rule)
         except CompilationError:
-            fallback = compile_with_deepseek(rule)
+            fallback = compile_with_deepseek(rule, timeout=timeout)
             if fallback is not None:
                 return fallback
             raise
 
+        # If a leaf fell back to `unknown.*` and DeepSeek is configured, let
+        # DeepSeek verify whether it's a creatively worded known keyword.
+        # If DeepSeek fails or times out, keep the deterministic AST (never 422).
+        if _has_unknown_keyword(compiled.when) and deepseek_enabled():
+            fallback = compile_with_deepseek(rule, timeout=timeout)
+            if fallback is not None:
+                return fallback
+        return compiled
+
 
 _REPORTABLE_KEYWORDS = frozenset(FEATURES) | frozenset(BUILTIN_FACTS)
+_RULESET_LLM_BUDGET_SECONDS = 6.0
 
 
 class RulesetCompiler:
@@ -1418,12 +1498,56 @@ class RulesetCompiler:
         that an enabled rule of the live ruleset reads (no `event.*` fields, no
         disabled rules' facts, and names not in the keyword table left out).
         """
+        enabled_rules = [rule for rule in ruleset.rules if rule.enabled]
+        deterministic: dict[int, CompiledRule] = {}
+        errors: dict[int, CompilationError] = {}
+        needs_llm: list[int] = []
+
+        # Pass 1: fast deterministic compilation for every enabled rule (<1 ms).
+        for idx, rule in enumerate(enabled_rules):
+            try:
+                compiled_rule = self._rule_compiler.compile_deterministic(rule)
+                deterministic[idx] = compiled_rule
+                if _has_unknown_keyword(compiled_rule.when) and deepseek_enabled():
+                    needs_llm.append(idx)
+            except CompilationError as exc:
+                errors[idx] = exc
+                needs_llm.append(idx)
+
+        # Pass 2: run any required DeepSeek fallbacks in parallel under a shared
+        # deadline so a ruleset never breaches the 8-second HTTP request limit.
+        if needs_llm and deepseek_enabled():
+            deadline = time.monotonic() + _RULESET_LLM_BUDGET_SECONDS
+            max_workers = min(len(needs_llm), 8)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_to_idx = {
+                    pool.submit(
+                        compile_with_deepseek,
+                        enabled_rules[idx],
+                        max(0.5, deadline - time.monotonic()),
+                    ): idx
+                    for idx in needs_llm
+                }
+                remaining = max(0.0, deadline - time.monotonic())
+                done, _pending = concurrent.futures.wait(future_to_idx, timeout=remaining)
+                for fut in done:
+                    idx = future_to_idx[fut]
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = None
+                    if res is not None:
+                        deterministic[idx] = res
+                        errors.pop(idx, None)
+
+        if errors:
+            first_idx = min(errors)
+            raise errors[first_idx]
+
         compiled: list[CompiledRule] = []
         keywords: set[str] = set()
-        for rule in ruleset.rules:
-            if not rule.enabled:
-                continue
-            compiled_rule = self._rule_compiler.compile(rule)
+        for idx in range(len(enabled_rules)):
+            compiled_rule = deterministic[idx]
             keywords |= collect_keywords(compiled_rule.when)
             compiled.append(compiled_rule)
 

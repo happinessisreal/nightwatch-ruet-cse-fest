@@ -40,6 +40,8 @@ class NightWatchHandler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     server_version = "NightWatch/1.0"
+    #: Close idle HTTP/1.1 keep-alive connections so worker threads don't leak.
+    timeout = 15.0
 
     # -- routing ---------------------------------------------------------------
 
@@ -69,7 +71,13 @@ class NightWatchHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "MALFORMED_JSON"})
             return
 
-        status, response = ENGINE.handle(payload)
+        try:
+            status, response = ENGINE.handle(payload)
+        except Exception as exc:
+            sys.stderr.write(f"Night Watch unhandled error on /decide: {exc!r}\n")
+            sys.stderr.flush()
+            self._send_json(500, {"error": "INTERNAL_ERROR"})
+            return
         self._send_json(status, response)
 
     # -- helpers ---------------------------------------------------------------

@@ -18,6 +18,7 @@ Steps 5-7 always follow step 4.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import threading
 import time
 from typing import Any, Mapping, Optional
@@ -217,11 +218,13 @@ class NightWatchEngine:
         if event_type not in EVENT_TYPES:
             return ErrorResponse(400, "UNKNOWN_TYPE")
 
-        for field_name in ("ts", "received_at"):
-            try:
-                parse_ts(raw[field_name])
-            except (ValueError, TypeError):
-                return ErrorResponse(400, "INVALID_FIELD")
+        try:
+            ts_val = parse_ts(raw["ts"])
+            received_val = parse_ts(raw["received_at"])
+        except (ValueError, TypeError):
+            return ErrorResponse(400, "INVALID_FIELD")
+        if received_val < ts_val:
+            return ErrorResponse(400, "INVALID_FIELD")
 
         # Required top-level fields for this event type (§7.3).
         required = _REQUIRED_FIELDS.get(event_type, ())
@@ -330,7 +333,7 @@ class NightWatchEngine:
             return ErrorResponse(400, "MISSING_FIELD")
         first_seen = cp["first_seen"]
         if first_seen is not None:
-            if not isinstance(first_seen, str):
+            if not isinstance(first_seen, str) or not _ISO_DATE_RE.match(first_seen):
                 return ErrorResponse(400, "INVALID_FIELD")
             try:
                 dt.date.fromisoformat(first_seen)
@@ -376,7 +379,14 @@ class NightWatchEngine:
     def _parse_session_config(
         self, config_raw: Mapping[str, Any]
     ) -> tuple[Optional[SessionConfig], Optional[ErrorResponse]]:
-        for req_key in ("hold_capacity_per_hour", "gap_timeout_ms", "accounts", "rules"):
+        for req_key in (
+            "night_start",
+            "night_end",
+            "hold_capacity_per_hour",
+            "gap_timeout_ms",
+            "accounts",
+            "rules",
+        ):
             if req_key not in config_raw or config_raw[req_key] is None:
                 return None, ErrorResponse(400, "MISSING_FIELD")
 
@@ -388,14 +398,17 @@ class NightWatchEngine:
         for entry in accounts_raw:
             if not isinstance(entry, Mapping):
                 return None, ErrorResponse(400, "INVALID_FIELD")
-            account_id = entry.get("account_id")
-            customer_id = entry.get("customer_id")
-            balance = entry.get("balance")
+            for req_acc_key in ("account_id", "customer_id", "balance"):
+                if req_acc_key not in entry or entry[req_acc_key] is None:
+                    return None, ErrorResponse(400, "MISSING_FIELD")
+            account_id = entry["account_id"]
+            customer_id = entry["customer_id"]
+            balance = entry["balance"]
             if not isinstance(account_id, str) or not account_id:
                 return None, ErrorResponse(400, "INVALID_FIELD")
             if not isinstance(customer_id, str) or not customer_id:
                 return None, ErrorResponse(400, "INVALID_FIELD")
-            if isinstance(balance, bool) or not isinstance(balance, int):
+            if isinstance(balance, bool) or not isinstance(balance, int) or balance < 0:
                 return None, ErrorResponse(400, "INVALID_FIELD")
             accounts.append(AccountConfig(account_id, customer_id, balance))
 
@@ -408,9 +421,7 @@ class NightWatchEngine:
 
         night_start = _optional_ts(config_raw.get("night_start"))
         night_end = _optional_ts(config_raw.get("night_end"))
-        if config_raw.get("night_start") is not None and night_start is None:
-            return None, ErrorResponse(400, "INVALID_FIELD")
-        if config_raw.get("night_end") is not None and night_end is None:
+        if night_start is None or night_end is None:
             return None, ErrorResponse(400, "INVALID_FIELD")
 
         return SessionConfig(night_start, night_end, capacity, gap_timeout, accounts), None
@@ -880,6 +891,32 @@ _STRING_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_NESTED_FIELDS: dict[str, tuple[str, ...]] = {
+    "customer": (
+        "id", "segment", "age_band", "account_age_days",
+        "last_active_days", "avg_monthly_out", "home_geo",
+    ),
+    "counterparty": ("account_id", "bank", "name", "first_seen"),
+    "beneficiary": ("account_id", "bank", "name"),
+    "merchant": ("id", "category", "country"),
+}
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """JSON-typed structural equality where booleans never equal integers."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        if a.keys() != b.keys():
+            return False
+        return all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _same_payload(
     stored: Optional[Mapping[str, Any]], incoming: Mapping[str, Any]
 ) -> bool:
@@ -887,11 +924,12 @@ def _same_payload(
 
     Compares the envelope (excluding `received_at`) and all documented fields
     for the event's type, including optional `memo` when applicable, ignoring
-    undocumented extra fields (Problem Statement §7.2).
+    undocumented extra fields at both top level and inside nested blocks
+    (Problem Statement §7.2).
     """
     if stored is None:
         return False
-    return _comparable(stored) == _comparable(incoming)
+    return _strict_equal(_comparable(stored), _comparable(incoming))
 
 
 def _comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -901,7 +939,15 @@ def _comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
     keys.extend(_REQUIRED_FIELDS.get(event_type, ()))
     if event_type in ("TRANSFER", "MFS_CASHOUT"):
         keys.append("memo")
-    return {key: raw.get(key) for key in keys}
+    result: dict[str, Any] = {}
+    for key in keys:
+        val = raw.get(key)
+        nested = _NESTED_FIELDS.get(key)
+        if nested is not None and isinstance(val, Mapping):
+            result[key] = {nk: val.get(nk) for nk in nested}
+        else:
+            result[key] = val
+    return result
 
 
 def _optional_ts(value: Any) -> Optional[dt.datetime]:
