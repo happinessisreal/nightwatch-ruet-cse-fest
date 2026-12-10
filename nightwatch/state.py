@@ -60,8 +60,6 @@ class AccountState:
     reserved: int = 0
     #: Set when a rule freezes the account; lasts for the rest of the night.
     frozen: bool = False
-    #: Payees the bank has confirmed as fraudsters (Problem Statement §10.4).
-    confirmed_fraud_payees: set[str] = field(default_factory=set)
 
     @property
     def available(self) -> int:
@@ -136,8 +134,6 @@ class SessionState:
     #: Holds taken per hour, keyed by Dhaka (date, hour).
     hold_capacity_used: dict[tuple[dt.date, int], int] = field(default_factory=dict)
 
-    #: Events that arrived before their turn, by seq (Problem Statement §6).
-    pending: dict[int, Mapping[str, Any]] = field(default_factory=dict)
     #: Monotonic timestamp when the night started waiting for each missing seq.
     waiting_since: dict[int, float] = field(default_factory=dict)
 

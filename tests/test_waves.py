@@ -8,11 +8,13 @@ at all. The service must not wait for ever for a lost event.
 from __future__ import annotations
 
 import copy
+import os
 import threading
 import time
 import unittest
+from unittest import mock
 
-from nightwatch.engine import NightWatchEngine
+from nightwatch.engine import DEFAULT_GAP_EXTRA_S, NightWatchEngine, _gap_extra_s
 from nightwatch.waves import GapBuffer
 
 from . import fixtures
@@ -320,6 +322,66 @@ class TestAnalystVerdicts(unittest.TestCase):
         state = self.engine.session("S-001")
         self.assertEqual(state.accounts["A-999"].balance, 15000)
         self.assertEqual(state.accounts["A-113"].balance, 65000)
+
+
+class TestGapJitterAllowance(unittest.TestCase):
+    """NIGHTWATCH_GAP_EXTRA_S extends gap_timeout_ms safely and dynamically."""
+
+    def test_env_parsing_and_fallbacks(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NIGHTWATCH_GAP_EXTRA_S", None)
+            self.assertEqual(_gap_extra_s(), DEFAULT_GAP_EXTRA_S)
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "0"}):
+            self.assertEqual(_gap_extra_s(), 0.0)
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": ""}):
+            self.assertEqual(_gap_extra_s(), DEFAULT_GAP_EXTRA_S)
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "bad"}):
+            self.assertEqual(_gap_extra_s(), DEFAULT_GAP_EXTRA_S)
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "nan"}):
+            self.assertEqual(_gap_extra_s(), DEFAULT_GAP_EXTRA_S)
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "-2"}):
+            self.assertEqual(_gap_extra_s(), 0.0)
+
+    def test_delayed_event_within_jitter_allowance_is_not_stale(self) -> None:
+        """Event arriving after gap_timeout_ms but before gap_timeout_ms + extra succeeds."""
+        engine = NightWatchEngine()
+        cfg = copy.deepcopy(fixtures.CONFIG)
+        cfg["gap_timeout_ms"] = 80
+        engine.handle(fixtures.session_start(config=cfg))
+
+        results: dict[int, tuple[int, dict]] = {}
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "0.35"}):
+            def send_seq3() -> None:
+                results[3] = engine.handle(
+                    fixtures.transfer(3, "2026-12-10T23:20:00+06:00", amount=60000)
+                )
+
+            t = threading.Thread(target=send_seq3)
+            t.start()
+            # Arrive at 160ms: past gap_timeout_ms (80ms) but inside 80ms + 350ms
+            time.sleep(0.16)
+            results[2] = engine.handle(fixtures.sim_swap(2, "2026-12-10T23:05:00+06:00"))
+            t.join(timeout=3)
+
+        self.assertEqual(results[2][0], 200)
+        self.assertEqual(results[3][0], 200)
+        self.assertEqual(results[3][1]["decision"], "DECLINE")
+        self.assertEqual(results[3][1]["facts"]["f.mins_since_sim_swap"], 15)
+
+    def test_zero_extra_gives_up_promptly(self) -> None:
+        engine = NightWatchEngine()
+        cfg = copy.deepcopy(fixtures.CONFIG)
+        cfg["gap_timeout_ms"] = 80
+        engine.handle(fixtures.session_start(config=cfg))
+
+        with mock.patch.dict(os.environ, {"NIGHTWATCH_GAP_EXTRA_S": "0"}):
+            t0 = time.monotonic()
+            status, body = engine.handle(fixtures.login(3, "2026-12-10T23:03:00+06:00"))
+            elapsed = time.monotonic() - t0
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["decision"], "ACK")
+        self.assertLess(elapsed, 0.5)
 
 
 def _now():

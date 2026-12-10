@@ -74,7 +74,7 @@ def _build_system_prompt() -> str:
         "do NOT add an extra event.type=\"TRANSFER\" leaf when counterparty.* already implies a transfer; "
         "freeze=true ONLY if 'freeze the account' is said on DECLINE; "
         "stop=true for 'don't check any further rules', false for 'keep checking the rest'; "
-        "for undefined facts/windows use 'unknown.<name>'.\n"
+        "NEVER invent keyword names — use ONLY the exact keywords listed below, or 'unknown.<name>' for facts/windows not defined in the table.\n"
         f"Built-ins: {builtins_list}\n"
         f"Event fields: {events_list}\n"
         "Features: " + "; ".join(feature_lines) + "\n"
@@ -103,6 +103,12 @@ def validate_condition(node: Any, depth: int = 0) -> bool:
             return False
         if op not in _VALID_OPS:
             return False
+        if op != "is_missing" and "value" not in node:
+            return False
+        if op in ("gt", "gte", "lt", "lte"):
+            val = node.get("value")
+            if isinstance(val, bool) or not isinstance(val, int):
+                return False
         if op in ("in", "not_in", "contains_any") and not isinstance(node.get("value"), list):
             return False
         return True
@@ -143,7 +149,15 @@ def parse_llm_payload(payload: Any, rule: Rule) -> Optional[CompiledRule]:
     )
 
 
-def compile_with_deepseek(rule: Rule) -> Optional[CompiledRule]:
+def deepseek_enabled() -> bool:
+    """True when the optional DeepSeek fallback compiler is configured."""
+    return bool((os.environ.get("DEEPSEEK_API_KEY") or "").strip())
+
+
+def compile_with_deepseek(
+    rule: Rule,
+    timeout: Optional[float] = None,
+) -> Optional[CompiledRule]:
     """Fallback compiler via DeepSeek API. Returns None if disabled or failed."""
     api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
     if not api_key:
@@ -156,10 +170,11 @@ def compile_with_deepseek(rule: Rule) -> Optional[CompiledRule]:
 
     url = (os.environ.get("DEEPSEEK_BASE_URL") or _DEFAULT_URL).strip()
     model = (os.environ.get("DEEPSEEK_MODEL") or _DEFAULT_MODEL).strip()
-    try:
-        timeout = float(os.environ.get("DEEPSEEK_TIMEOUT") or _DEFAULT_TIMEOUT)
-    except ValueError:
-        timeout = _DEFAULT_TIMEOUT
+    if timeout is None:
+        try:
+            timeout = float(os.environ.get("DEEPSEEK_TIMEOUT") or _DEFAULT_TIMEOUT)
+        except ValueError:
+            timeout = _DEFAULT_TIMEOUT
     timeout = max(0.5, min(timeout, 6.0))
 
     req_body = json.dumps({

@@ -18,7 +18,9 @@ Steps 5-7 always follow step 4.
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
+import re
 import threading
 import time
 from typing import Any, Mapping, Optional
@@ -57,12 +59,29 @@ ACK_RESPONSE = Response(
 #: Decision restrictiveness when multiple non-stopping rules match.
 _DECISION_SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 
-#: Extra wait on top of gap_timeout_ms before giving up a missing seq, to
-#: absorb network jitter between the grader and us (a wave staggers by up to
+#: Default extra wait on top of gap_timeout_ms before giving up a missing seq,
+#: to absorb network jitter between the grader and us (a wave staggers by up to
 #: 100 ms, but the internet adds more). Safe: a late copy of a dropped event
 #: arrives at least 4 s after its slot was given up (Problem Statement §6.2),
 #: and the HTTP timeout is 8 s.
-GAP_EXTRA_S = float(os.environ.get("NIGHTWATCH_GAP_EXTRA_S", "1.0"))
+DEFAULT_GAP_EXTRA_S = 1.0
+
+
+def _gap_extra_s() -> float:
+    """Read NIGHTWATCH_GAP_EXTRA_S dynamically (supports .env and safe fallback)."""
+    raw = os.environ.get("NIGHTWATCH_GAP_EXTRA_S")
+    if raw is None or not raw.strip():
+        return DEFAULT_GAP_EXTRA_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_GAP_EXTRA_S
+    if not math.isfinite(value):
+        return DEFAULT_GAP_EXTRA_S
+    return max(0.0, value)
+
+
+GAP_EXTRA_S = _gap_extra_s()
 
 
 class NightWatchEngine:
@@ -74,11 +93,12 @@ class NightWatchEngine:
     events up to `config.gap_timeout_ms` before giving up a missing slot.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, gap_extra_s: Optional[float] = None) -> None:
         self._sessions: dict[str, SessionState] = {}
         #: Guards the session registry itself.
         self._lock = threading.Lock()
         self._compiler = RulesetCompiler()
+        self._configured_gap_extra_s = gap_extra_s
 
     # -- session lifecycle -----------------------------------------------------
 
@@ -179,9 +199,9 @@ class NightWatchEngine:
                 return result
 
             # 5. Early arrival (seq > state.next_seq): wait up to gap_timeout_ms
-            #    for the missing slot(s) before giving them up (Problem Statement §6.2).
+            #    (+ jitter allowance) for the missing slot(s) before giving them up (§6.2).
             now = _monotonic()
-            timeout_s = max(0.0, self._gap_timeout_ms(state) / 1000.0) + GAP_EXTRA_S
+            timeout_s = max(0.0, self._gap_timeout_ms(state) / 1000.0 + self._gap_extra_s())
 
             for missing in range(state.next_seq, seq):
                 if missing not in state.responses and missing not in state.skipped_seqs:
@@ -206,6 +226,11 @@ class NightWatchEngine:
             state.config.gap_timeout_ms if state.config else DEFAULT_GAP_TIMEOUT_MS
         )
 
+    def _gap_extra_s(self) -> float:
+        if self._configured_gap_extra_s is not None:
+            return max(0.0, float(self._configured_gap_extra_s))
+        return _gap_extra_s()
+
     # -- validation ------------------------------------------------------------
 
     def _validate(self, raw: Mapping[str, Any]) -> Optional[ErrorResponse]:
@@ -225,11 +250,13 @@ class NightWatchEngine:
         if event_type not in EVENT_TYPES:
             return ErrorResponse(400, "UNKNOWN_TYPE")
 
-        for field_name in ("ts", "received_at"):
-            try:
-                parse_ts(raw[field_name])
-            except (ValueError, TypeError):
-                return ErrorResponse(400, "INVALID_FIELD")
+        try:
+            ts_val = parse_ts(raw["ts"])
+            received_val = parse_ts(raw["received_at"])
+        except (ValueError, TypeError):
+            return ErrorResponse(400, "INVALID_FIELD")
+        if received_val < ts_val:
+            return ErrorResponse(400, "INVALID_FIELD")
 
         # Required top-level fields for this event type (§7.3).
         required = _REQUIRED_FIELDS.get(event_type, ())
@@ -338,7 +365,7 @@ class NightWatchEngine:
             return ErrorResponse(400, "MISSING_FIELD")
         first_seen = cp["first_seen"]
         if first_seen is not None:
-            if not isinstance(first_seen, str):
+            if not isinstance(first_seen, str) or not _ISO_DATE_RE.match(first_seen):
                 return ErrorResponse(400, "INVALID_FIELD")
             try:
                 dt.date.fromisoformat(first_seen)
@@ -384,7 +411,14 @@ class NightWatchEngine:
     def _parse_session_config(
         self, config_raw: Mapping[str, Any]
     ) -> tuple[Optional[SessionConfig], Optional[ErrorResponse]]:
-        for req_key in ("hold_capacity_per_hour", "gap_timeout_ms", "accounts", "rules"):
+        for req_key in (
+            "night_start",
+            "night_end",
+            "hold_capacity_per_hour",
+            "gap_timeout_ms",
+            "accounts",
+            "rules",
+        ):
             if req_key not in config_raw or config_raw[req_key] is None:
                 return None, ErrorResponse(400, "MISSING_FIELD")
 
@@ -396,14 +430,17 @@ class NightWatchEngine:
         for entry in accounts_raw:
             if not isinstance(entry, Mapping):
                 return None, ErrorResponse(400, "INVALID_FIELD")
-            account_id = entry.get("account_id")
-            customer_id = entry.get("customer_id")
-            balance = entry.get("balance")
+            for req_acc_key in ("account_id", "customer_id", "balance"):
+                if req_acc_key not in entry or entry[req_acc_key] is None:
+                    return None, ErrorResponse(400, "MISSING_FIELD")
+            account_id = entry["account_id"]
+            customer_id = entry["customer_id"]
+            balance = entry["balance"]
             if not isinstance(account_id, str) or not account_id:
                 return None, ErrorResponse(400, "INVALID_FIELD")
             if not isinstance(customer_id, str) or not customer_id:
                 return None, ErrorResponse(400, "INVALID_FIELD")
-            if isinstance(balance, bool) or not isinstance(balance, int):
+            if isinstance(balance, bool) or not isinstance(balance, int) or balance < 0:
                 return None, ErrorResponse(400, "INVALID_FIELD")
             accounts.append(AccountConfig(account_id, customer_id, balance))
 
@@ -416,9 +453,7 @@ class NightWatchEngine:
 
         night_start = _optional_ts(config_raw.get("night_start"))
         night_end = _optional_ts(config_raw.get("night_end"))
-        if config_raw.get("night_start") is not None and night_start is None:
-            return None, ErrorResponse(400, "INVALID_FIELD")
-        if config_raw.get("night_end") is not None and night_end is None:
+        if night_start is None or night_end is None:
             return None, ErrorResponse(400, "INVALID_FIELD")
 
         return SessionConfig(night_start, night_end, capacity, gap_timeout, accounts), None
@@ -888,6 +923,32 @@ _STRING_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_NESTED_FIELDS: dict[str, tuple[str, ...]] = {
+    "customer": (
+        "id", "segment", "age_band", "account_age_days",
+        "last_active_days", "avg_monthly_out", "home_geo",
+    ),
+    "counterparty": ("account_id", "bank", "name", "first_seen"),
+    "beneficiary": ("account_id", "bank", "name"),
+    "merchant": ("id", "category", "country"),
+}
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """JSON-typed structural equality where booleans never equal integers."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        if a.keys() != b.keys():
+            return False
+        return all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _same_payload(
     stored: Optional[Mapping[str, Any]], incoming: Mapping[str, Any]
 ) -> bool:
@@ -895,11 +956,12 @@ def _same_payload(
 
     Compares the envelope (excluding `received_at`) and all documented fields
     for the event's type, including optional `memo` when applicable, ignoring
-    undocumented extra fields (Problem Statement §7.2).
+    undocumented extra fields at both top level and inside nested blocks
+    (Problem Statement §7.2).
     """
     if stored is None:
         return False
-    return _comparable(stored) == _comparable(incoming)
+    return _strict_equal(_comparable(stored), _comparable(incoming))
 
 
 def _comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -909,7 +971,15 @@ def _comparable(raw: Mapping[str, Any]) -> dict[str, Any]:
     keys.extend(_REQUIRED_FIELDS.get(event_type, ()))
     if event_type in ("TRANSFER", "MFS_CASHOUT"):
         keys.append("memo")
-    return {key: raw.get(key) for key in keys}
+    result: dict[str, Any] = {}
+    for key in keys:
+        val = raw.get(key)
+        nested = _NESTED_FIELDS.get(key)
+        if nested is not None and isinstance(val, Mapping):
+            result[key] = {nk: val.get(nk) for nk in nested}
+        else:
+            result[key] = val
+    return result
 
 
 def _optional_ts(value: Any) -> Optional[dt.datetime]:

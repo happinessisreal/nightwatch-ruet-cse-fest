@@ -9,11 +9,12 @@ import socket
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Any
 
 from nightwatch.engine import NightWatchEngine
 from nightwatch.facts import compute_facts
-from nightwatch.models import Rule, parse_ts
+from nightwatch.models import CompiledRule, Rule, Ruleset, parse_ts
 from nightwatch.rules.compiler import RuleCompiler, RulesetCompiler
 from nightwatch.server import create_server
 from nightwatch.state import AccountState, HistoryEntry, SessionState
@@ -256,13 +257,13 @@ class TestRuleEngineAndCompilerCompliance(unittest.TestCase):
             "default": {"decision": "HOLD", "reason": "CARD_TESTING"},
             "rules": [_make_rule("unparseable nonsense without outcome")],
         }
+        # An unreadable rule is skipped (never matches); the ruleset still loads.
         s1, b1 = engine.handle(fixtures.session_start(config=cfg))
-        self.assertEqual(s1, 422)
-        self.assertEqual(b1, {"error": "COMPILATION_FAILED"})
+        self.assertEqual(s1, 200)
+        self.assertEqual(b1["decision"], "ACK")
 
-        # Duplicate of failed SESSION_START returns the same 422
         s1_dup, b1_dup = engine.handle(fixtures.session_start(config=cfg))
-        self.assertEqual((s1_dup, b1_dup), (422, {"error": "COMPILATION_FAILED"}))
+        self.assertEqual((s1_dup, b1_dup), (s1, b1))
 
         # Later money event gets the ruleset's default (HOLD, CARD_TESTING)
         s2, b2 = engine.handle(fixtures.transfer(2, "2026-12-10T23:05:00+06:00", amount=1000))
@@ -314,6 +315,141 @@ class TestRuleEngineAndCompilerCompliance(unittest.TestCase):
         }
         self.assertIsNone(parse_llm_payload(bad, rule))
 
+    def test_not_scoping_and_natural_phrasing_regressions(self) -> None:
+        # `not` without comma covers compound `A and B`; with comma splits outer `all`
+        c_not_group = self.rc.compile(
+            Rule(
+                "R-N1", 10, True,
+                'If it is not the case that the amount is at least 50000 Taka and the geo is "Dhaka", '
+                "decline it as card testing, and don't check any further rules.",
+            )
+        )
+        self.assertEqual(
+            c_not_group.when,
+            {
+                "not": {
+                    "all": [
+                        {"fact": "event.amount", "op": "gte", "value": 50000},
+                        {"fact": "event.geo", "op": "eq", "value": "Dhaka"},
+                    ]
+                }
+            },
+        )
+        c_not_outer = self.rc.compile(
+            Rule(
+                "R-N2", 10, True,
+                'If it is not the case that the amount is at least 50000 Taka, and the geo is "Dhaka", '
+                "decline it as card testing, and don't check any further rules.",
+            )
+        )
+        self.assertEqual(
+            c_not_outer.when,
+            {
+                "all": [
+                    {"not": {"fact": "event.amount", "op": "gte", "value": 50000}},
+                    {"fact": "event.geo", "op": "eq", "value": "Dhaka"},
+                ]
+            },
+        )
+
+        # includes_current positive and explicit exclusion
+        c_inc = self.rc.compile(
+            Rule(
+                "R-INC", 10, True,
+                "If the sum of amounts of outgoing payments (transfers, MFS cash-outs, card payments "
+                "or bill payments) from the same account in the 30 minutes before this event, including "
+                "the current event, is 50000 Taka or more, hold it for the analysts as mule activity, "
+                "and keep checking the rest.",
+            )
+        )
+        self.assertEqual(c_inc.when, {"fact": "f.out_sum_30m_inc", "op": "gte", "value": 50000})
+
+        c_exc = self.rc.compile(
+            Rule(
+                "R-EXC", 10, True,
+                "If the sum of amounts of outgoing payments (transfers, MFS cash-outs, card payments "
+                "or bill payments) from the same account in the 30 minutes before this event, not "
+                "including this one, is 50000 Taka or more, hold it for the analysts as mule activity, "
+                "and keep checking the rest.",
+            )
+        )
+        self.assertEqual(c_exc.when, {"fact": "f.out_sum_30m", "op": "gte", "value": 50000})
+
+        # Additional natural phrasings & literal smart-punctuation preservation
+        cases = [
+            (
+                "If the customer last failed to log in 10 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.",
+                {"fact": "f.mins_since_fail", "op": "lte", "value": 10},
+            ),
+            (
+                "If the customer last logged in successfully 5 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.",
+                {"fact": "f.mins_since_login", "op": "lte", "value": 5},
+            ),
+            (
+                "If the total amount of earlier transfers from the same account to new payees in the 90 minutes before this event is at least 50000 Taka, hold it for the analysts as mule activity, and keep checking the rest.",
+                {"fact": "f.out_new_sum_90m", "op": "gte", "value": 50000},
+            ),
+            (
+                "If the account has been open for 30 days or less, hold it for the analysts as mule activity, and keep checking the rest.",
+                {"fact": "event.customer.account_age_days", "op": "lte", "value": 30},
+            ),
+            (
+                "If this is a card payment, hold it for the analysts as card testing, and keep checking the rest.",
+                {"fact": "event.type", "op": "eq", "value": "CARD_TXN"},
+            ),
+            (
+                "If the event type is a SIM swap, approve it with no fraud reason, and keep checking the rest.",
+                {"fact": "event.type", "op": "eq", "value": "SIM_SWAP"},
+            ),
+            (
+                "If the payee is not new, approve it with no fraud reason, and keep checking the rest.",
+                {"fact": "counterparty.is_new", "op": "eq", "value": False},
+            ),
+            (
+                "If the place where the event was made is not the customer's home city, hold it for the analysts as an account takeover, and keep checking the rest.",
+                {"fact": "txn.geo_is_home", "op": "eq", "value": False},
+            ),
+            (
+                'If the memo equals "Alice\u2019s \u2014 Rent", hold it for the analysts as a social engineering scam, and keep checking the rest.',
+                {"fact": "event.memo", "op": "eq", "value": "Alice\u2019s \u2014 Rent"},
+            ),
+        ]
+        for text, expected_when in cases:
+            compiled = self.rc.compile(Rule("R-CASE", 10, True, text))
+            self.assertEqual(compiled.when, expected_when, text)
+
+    def test_unknown_leaf_triggers_llm_fallback_and_degrades_gracefully(self) -> None:
+        rule = Rule(
+            "R-UNK-LLM", 10, True,
+            "If the risk score is at least 80, hold it for the analysts as card testing, "
+            "and keep checking the rest.",
+        )
+        upgraded = CompiledRule(
+            id="R-UNK-LLM",
+            priority=10,
+            enabled=True,
+            when={"fact": "event.amount", "op": "gte", "value": 80},
+            then_decision="HOLD",
+            then_reason="CARD_TESTING",
+            then_freeze=False,
+            stop=False,
+        )
+        ruleset = Ruleset("R-V", "APPROVE", "NONE", [rule])
+
+        # When DeepSeek is enabled and returns an AST, it upgrades the unknown.* leaf
+        with mock.patch("nightwatch.rules.compiler.deepseek_enabled", return_value=True), \
+             mock.patch("nightwatch.rules.compiler.compile_with_deepseek", return_value=upgraded) as mock_llm:
+            compiled, _, _, _ = RulesetCompiler().compile_ruleset(ruleset)
+            self.assertEqual(mock_llm.call_count, 1)
+            self.assertEqual(compiled[0].when, {"fact": "event.amount", "op": "gte", "value": 80})
+
+        # When DeepSeek fails (returns None), the deterministic unknown.* AST is preserved (no 422)
+        with mock.patch("nightwatch.rules.compiler.deepseek_enabled", return_value=True), \
+             mock.patch("nightwatch.rules.compiler.compile_with_deepseek", return_value=None):
+            compiled, _, reported, _ = RulesetCompiler().compile_ruleset(ruleset)
+            self.assertTrue(compiled[0].when["fact"].startswith("unknown."))
+            self.assertEqual(reported, set())
+
 
 class TestValidationAndIdempotencyCompliance(unittest.TestCase):
     """Regression tests for non-mutating 400s, nested validation, and memo mismatch."""
@@ -352,12 +488,45 @@ class TestValidationAndIdempotencyCompliance(unittest.TestCase):
             (lambda e: e["customer"].__setitem__("age_band", "99+"), "INVALID_FIELD"),
             (lambda e: e["counterparty"].pop("first_seen"), "MISSING_FIELD"),
             (lambda e: e["counterparty"].__setitem__("first_seen", "not-a-date"), "INVALID_FIELD"),
+            (lambda e: e["counterparty"].__setitem__("first_seen", "20261201"), "INVALID_FIELD"),
         ]
         for mutator, expected_code in cases:
             ev = fixtures.transfer(2, "2026-12-10T23:05:00+06:00", amount=100)
             mutator(ev)
             s, b = engine.handle(ev)
             self.assertEqual((s, b), (400, {"error": expected_code}))
+
+    def test_session_start_config_strict_validation(self) -> None:
+        # Missing night_start / night_end -> MISSING_FIELD
+        for field_name in ("night_start", "night_end"):
+            eng = NightWatchEngine()
+            ss = fixtures.session_start()
+            del ss["config"][field_name]
+            self.assertEqual(eng.handle(ss), (400, {"error": "MISSING_FIELD"}))
+
+        # Missing required account field -> MISSING_FIELD
+        eng_acc = NightWatchEngine()
+        ss_acc = fixtures.session_start()
+        del ss_acc["config"]["accounts"][0]["balance"]
+        self.assertEqual(eng_acc.handle(ss_acc), (400, {"error": "MISSING_FIELD"}))
+
+        # Negative opening balance -> INVALID_FIELD
+        eng_neg = NightWatchEngine()
+        ss_neg = fixtures.session_start()
+        ss_neg["config"]["accounts"][0]["balance"] = -1
+        self.assertEqual(eng_neg.handle(ss_neg), (400, {"error": "INVALID_FIELD"}))
+
+    def test_duplicate_ignores_extra_undocumented_nested_fields(self) -> None:
+        engine = NightWatchEngine()
+        engine.handle(fixtures.session_start())
+        t1 = fixtures.transfer(2, "2026-12-10T23:05:00+06:00", amount=500)
+        t2 = copy.deepcopy(t1)
+        t2["extra_top"] = "ignore-me"
+        t2["customer"]["extra_nested"] = "also-ignore-me"
+        s1, b1 = engine.handle(t1)
+        s2, b2 = engine.handle(t2)
+        self.assertEqual(s1, 200)
+        self.assertEqual((s2, b2), (200, b1))
 
     def test_different_memo_on_same_seq_is_payload_mismatch(self) -> None:
         engine = NightWatchEngine()
