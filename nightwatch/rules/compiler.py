@@ -700,8 +700,17 @@ _WINDOW_RE = re.compile(
     r"\bin\s+the\s+(?:last\s+|past\s+)?(\d+)\s*minutes?\s*(?:before(?:\s+this\s+(?:event|one|transfer|payment|cash-?out|login))?)?"
 )
 
+# The desk's wording is free (Rule Language §1.7), so "the current event counts
+# too" comes in many forms: "including this one", "counting this one too",
+# "this one included", "the current event also counts" ... A negated form
+# ("not counting this one", "without this one") must NOT match.
+_THIS_ONE = r"(?:this|the\s+current)(?:\s+(?:one|event|payment|transfer|cash-?out))?"
 _INCLUDES_CURRENT_RE = re.compile(
-    r"\b(?:including\s+this(?:\s+(?:one|event|payment|transfer|cash-?out))?|current\s+event\s+also\s+counts)\b"
+    r"(?<!\bnot )(?<!\bwithout )\b(?:"
+    rf"(?:including|counting|plus)\s+{_THIS_ONE}(?:\s+(?:too|also|as\s+well))?"
+    rf"|{_THIS_ONE}\s+(?:included|too|as\s+well|also\s+counts|counts\s+too|counts\s+as\s+well)"
+    r"|current\s+event\s+also\s+counts"
+    r")\b"
 )
 
 

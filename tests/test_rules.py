@@ -163,6 +163,39 @@ class TestOutcomeVocabulary(unittest.TestCase):
             )
 
 
+class TestCurrentEventIncluded(unittest.TestCase):
+    """f.out_sum_30m vs f.out_sum_30m_inc differ only by "this one counts too"."""
+
+    OUT = (
+        "the total amount of outgoing payments (transfers, MFS cash-outs, card payments "
+        "or bill payments) from the same account in the 30 minutes before this one{inc}"
+    )
+
+    def fact_for(self, inc: str) -> str:
+        text = (
+            "If " + self.OUT.format(inc=inc) + " is more than 100000, hold it for the "
+            "analysts as mule activity, and keep checking the rest."
+        )
+        return RuleCompiler().compile(Rule("R", 1, True, text)).when["fact"]
+
+    def test_inclusive_wordings(self) -> None:
+        for inc in (
+            ", including this one,",
+            ", counting this one too,",
+            ", this one included,",
+            ", the current event also counts,",
+            ", counting the current one as well,",
+            ", this one too,",
+        ):
+            with self.subTest(inc=inc):
+                self.assertEqual(self.fact_for(inc), "f.out_sum_30m_inc")
+
+    def test_exclusive_wordings(self) -> None:
+        for inc in ("", ", not counting this one,", ", not including this one,"):
+            with self.subTest(inc=inc):
+                self.assertEqual(self.fact_for(inc), "f.out_sum_30m")
+
+
 class TestBoundaryWording(unittest.TestCase):
     """The boundary words of Rule Language §1.7."""
 
