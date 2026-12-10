@@ -270,6 +270,50 @@ class TestRuleEngineAndCompilerCompliance(unittest.TestCase):
         self.assertEqual(b2["decision"], "HOLD")
         self.assertEqual(b2["reason_codes"], ["CARD_TESTING"])
 
+    def test_devices_60m_and_dev_people_60m_do_not_collide(self) -> None:
+        c_dev = self.rc.compile(
+            Rule(
+                "R-DEV", 10, True,
+                "If the number of different devices among earlier logins of the same customer "
+                "in the 60 minutes before this event is 2 or more, hold it for the analysts as "
+                "account takeover, and keep checking the rest.",
+            )
+        )
+        self.assertEqual(c_dev.when, {"fact": "f.devices_60m", "op": "gte", "value": 2})
+
+        c_ppl = self.rc.compile(
+            Rule(
+                "R-PPL", 10, True,
+                "If the number of different customers among earlier logins or transfers of the "
+                "same device in the 60 minutes before this event is 3 or more, hold it for the "
+                "analysts as mule activity, and keep checking the rest.",
+            )
+        )
+        self.assertEqual(c_ppl.when, {"fact": "f.dev_people_60m", "op": "gte", "value": 3})
+
+    def test_deepseek_fallback_validates_and_parses_payload(self) -> None:
+        from nightwatch.rules.llm_fallback import parse_llm_payload
+
+        rule = Rule("R-LLM", 15, True, "some creative wording")
+        valid = {
+            "when": {"fact": "event.amount", "op": "gte", "value": 50000},
+            "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True},
+            "stop": True,
+        }
+        compiled = parse_llm_payload(valid, rule)
+        self.assertIsNotNone(compiled)
+        self.assertEqual(compiled.id, "R-LLM")
+        self.assertEqual(compiled.then_decision, "DECLINE")
+        self.assertTrue(compiled.then_freeze)
+
+        # Invalid operator or non-list for `in` is rejected
+        bad = {
+            "when": {"fact": "event.rail", "op": "in", "value": "NPSB"},
+            "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+            "stop": False,
+        }
+        self.assertIsNone(parse_llm_payload(bad, rule))
+
 
 class TestValidationAndIdempotencyCompliance(unittest.TestCase):
     """Regression tests for non-mutating 400s, nested validation, and memo mismatch."""

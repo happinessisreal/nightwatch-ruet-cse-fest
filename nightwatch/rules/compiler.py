@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from ..keywords import BUILTIN_FACTS, FEATURES
 from ..models import CompiledRule, Rule
+from .llm_fallback import compile_with_deepseek
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -940,13 +941,35 @@ def _resolve_feature_keyword(
 
     # C1. Distinct counts
     if is_distinct:
+        if re.search(
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:agent_id|agents?)\b",
+            clause,
+        ):
+            return "f.agents_90m" if window == 90 else f"unknown.f_agents_{window}m"
+        if re.search(
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:device_id|devices?)\b",
+            clause,
+        ):
+            return "f.devices_60m" if window == 60 else f"unknown.f_devices_{window}m"
+        if re.search(
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:customer\.id|people|customers?|persons?)\b",
+            clause,
+        ):
+            return "f.dev_people_60m" if window == 60 else f"unknown.f_dev_people_{window}m"
+        if re.search(
+            r"\b(?:different|distinct|unique)\s+(?:values\s+of\s+)?(?:event\.)?(?:account_id|senders?|payers?|accounts?)\b",
+            clause,
+        ):
+            if window == 15:
+                return "f.senders_15m"
+            if window == 30:
+                return "f.cp_senders_30m"
+            if window == 60:
+                return "f.senders_to_cp_60m" if includes_current else "f.payers_60m"
+            return f"unknown.f_senders_{window}m"
         if re.search(r"\bagents?\b", clause):
             return "f.agents_90m" if window == 90 else f"unknown.f_agents_{window}m"
-        if re.search(r"\bdevices?\b", clause) and not re.search(r"\b(?:people|customers?|persons?)\b", clause):
-            return "f.devices_60m" if window == 60 else f"unknown.f_devices_{window}m"
-        if re.search(r"\b(?:people|customers?|persons?)\b", clause):
-            return "f.dev_people_60m" if window == 60 else f"unknown.f_dev_people_{window}m"
-        if re.search(r"\b(?:senders?|payers?|accounts?)\b", clause):
+        if re.search(r"\b(?:senders?|payers?)\b", clause):
             if window == 15:
                 return "f.senders_15m"
             if window == 30:
@@ -1351,23 +1374,29 @@ class RuleCompiler:
     """Turns one rule's English into a `CompiledRule`."""
 
     def compile(self, rule: Rule) -> CompiledRule:
-        prose, strings = _extract_quotes(rule.text)
-        outcome, cond_prose = _extract_outcome_and_condition(prose)
-        if not cond_prose:
-            raise CompilationError("no condition found in rule text")
-        cond_prose = _protect_atomic_phrases(cond_prose)
-        cond_prose, lists = _protect_value_lists(cond_prose, strings)
-        condition = _parse_expr(cond_prose, strings, lists)
-        return CompiledRule(
-            id=rule.id,
-            priority=rule.priority,
-            enabled=rule.enabled,
-            when=condition,
-            then_decision=outcome["decision"],
-            then_reason=outcome["reason"],
-            then_freeze=outcome["freeze"],
-            stop=outcome["stop"],
-        )
+        try:
+            prose, strings = _extract_quotes(rule.text)
+            outcome, cond_prose = _extract_outcome_and_condition(prose)
+            if not cond_prose:
+                raise CompilationError("no condition found in rule text")
+            cond_prose = _protect_atomic_phrases(cond_prose)
+            cond_prose, lists = _protect_value_lists(cond_prose, strings)
+            condition = _parse_expr(cond_prose, strings, lists)
+            return CompiledRule(
+                id=rule.id,
+                priority=rule.priority,
+                enabled=rule.enabled,
+                when=condition,
+                then_decision=outcome["decision"],
+                then_reason=outcome["reason"],
+                then_freeze=outcome["freeze"],
+                stop=outcome["stop"],
+            )
+        except CompilationError:
+            fallback = compile_with_deepseek(rule)
+            if fallback is not None:
+                return fallback
+            raise
 
 
 _REPORTABLE_KEYWORDS = frozenset(FEATURES) | frozenset(BUILTIN_FACTS)
