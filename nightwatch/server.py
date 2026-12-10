@@ -169,7 +169,28 @@ def create_server(
     return server
 
 
+def _load_local_dotenv() -> None:
+    """Load key=value pairs from a local .env file if present (never overrides env)."""
+    env_path = os.path.join(os.getcwd(), ".env")
+    if not os.path.isfile(env_path):
+        return
+    try:
+        with open(env_path, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, value)
+    except OSError:
+        pass
+
+
 def main() -> int:
+    _load_local_dotenv()
     host = os.environ.get("NIGHTWATCH_HOST", "0.0.0.0")
     port = int(
         os.environ.get("NIGHTWATCH_PORT")

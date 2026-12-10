@@ -8,6 +8,10 @@ __pycache__/
 venv/
 env/
 
+# Local environment secrets
+.env
+.env.*
+
 # Local TLS certificates
 certs/
 *.pem
