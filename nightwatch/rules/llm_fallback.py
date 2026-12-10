@@ -37,28 +37,47 @@ _CACHE: dict[str, dict[str, Any]] = {}
 
 
 def _build_system_prompt() -> str:
-    features_list = ", ".join(sorted(FEATURES.keys()))
+    feature_lines = []
+    for name in sorted(FEATURES):
+        f = FEATURES[name]
+        types = "/".join(sorted(f.event_types))
+        win = f"{f.window}m" if f.window is not None else "no-window"
+        inc = ",incl-curr" if f.includes_current else ""
+        extra = ""
+        if f.amount_min is not None:
+            extra += f",amt>={f.amount_min}"
+        if f.amount_max is not None:
+            extra += f",amt<={f.amount_max}"
+        if f.value_key:
+            extra += f",val={f.value_key}"
+        feature_lines.append(f"{name}({f.kind},{types},key={f.key},{win}{inc}{extra})")
     builtins_list = ", ".join(BUILTIN_FACTS)
     events_list = ", ".join(EVENT_FIELDS)
     return (
         "You translate Byte City Bank natural-English fraud rules into exact JSON ASTs.\n"
-        "Return ONLY a JSON object with this exact shape:\n"
+        "Return ONLY a JSON object:\n"
         '{"when": <condition>, "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", '
         '"reason": "ACCOUNT_TAKEOVER"|"MULE_ACTIVITY"|"SOCIAL_ENGINEERING_SCAM"|'
         '"CARD_TESTING"|"DORMANT_REACTIVATION"|"NONE", "freeze": true|false}, "stop": true|false}\n'
-        "Condition forms:\n"
-        '- {"fact": "<keyword>", "op": "<op>", "value": <value>}\n'
-        '- {"all": [<condition>, ...]}\n'
-        '- {"any": [<condition>, ...]}\n'
-        '- {"not": <condition>}\n'
+        "Conditions: {\"fact\": kw, \"op\": op, \"value\": val} | {\"all\": [...]} | {\"any\": [...]} | {\"not\": cond}\n"
         "Operators: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing.\n"
-        "Preserve exact case/spacing inside quoted strings. Keep numbers as JSON integers.\n"
-        "freeze is true ONLY if 'freeze the account' is said on a DECLINE rule; otherwise false.\n"
-        "stop is true if 'don't check any further rules', false if 'keep checking the rest'.\n"
-        "If a rule mentions a fact or window not in the keyword table, use 'unknown.<name>'.\n"
-        f"Built-in facts: {builtins_list}\n"
-        f"Features: {features_list}\n"
+        "Exact published enums (UPPERCASE):\n"
+        "- event.customer.segment: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL\n"
+        "- event.customer.age_band: 18-25, 26-35, 36-45, 46-59, 60+\n"
+        "- event.rail: NPSB, BEFTN, RTGS, INTERNAL\n"
+        "- event.entry_mode: ONLINE, POS\n"
+        "- event.verdict: FRAUD, LEGIT\n"
+        "- event.type: LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, "
+        "TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT\n"
+        "Rules: preserve exact case/spacing inside quoted strings; numbers as ints; "
+        "\"elderly\" maps to event.customer.segment=\"ELDERLY\" (\"aged 60 or more\" -> age_band=\"60+\"); "
+        "do NOT add an extra event.type=\"TRANSFER\" leaf when counterparty.* already implies a transfer; "
+        "freeze=true ONLY if 'freeze the account' is said on DECLINE; "
+        "stop=true for 'don't check any further rules', false for 'keep checking the rest'; "
+        "for undefined facts/windows use 'unknown.<name>'.\n"
+        f"Built-ins: {builtins_list}\n"
         f"Event fields: {events_list}\n"
+        "Features: " + "; ".join(feature_lines) + "\n"
     )
 
 
