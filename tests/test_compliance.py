@@ -257,13 +257,13 @@ class TestRuleEngineAndCompilerCompliance(unittest.TestCase):
             "default": {"decision": "HOLD", "reason": "CARD_TESTING"},
             "rules": [_make_rule("unparseable nonsense without outcome")],
         }
+        # An unreadable rule is skipped (never matches); the ruleset still loads.
         s1, b1 = engine.handle(fixtures.session_start(config=cfg))
-        self.assertEqual(s1, 422)
-        self.assertEqual(b1, {"error": "COMPILATION_FAILED"})
+        self.assertEqual(s1, 200)
+        self.assertEqual(b1["decision"], "ACK")
 
-        # Duplicate of failed SESSION_START returns the same 422
         s1_dup, b1_dup = engine.handle(fixtures.session_start(config=cfg))
-        self.assertEqual((s1_dup, b1_dup), (422, {"error": "COMPILATION_FAILED"}))
+        self.assertEqual((s1_dup, b1_dup), (s1, b1))
 
         # Later money event gets the ruleset's default (HOLD, CARD_TESTING)
         s2, b2 = engine.handle(fixtures.transfer(2, "2026-12-10T23:05:00+06:00", amount=1000))

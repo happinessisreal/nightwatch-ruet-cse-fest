@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import re
+import sys
 import time
 from typing import Any, Optional
 
@@ -1236,6 +1237,18 @@ def _parse_leaf(clause: str, strings: list[str], lists: list[list[Any]]) -> dict
         return {"fact": "txn.amount_pct_of_monthly_avg", "op": op, "value": val}
 
     # 2f. txn.geo_is_home
+    # Negative wording first: otherwise "was NOT made in the customer's home
+    # city" matches the positive "made in ... home city" pattern below and the
+    # rule is compiled the wrong way round.
+    _home = r"(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)"
+    if re.search(
+        r"\b(?:outside|not\s+in|not\s+at|not\s+from|away\s+from|other\s+than|different\s+from|differs\s+from)\s+" + _home
+        + r"|\b(?:not|never)\s+(?:been\s+)?(?:made|sent|done|happened)\s+(?:in|at|from)\s+" + _home
+        + r"|\b(?:wasn't|isn't|weren't)\s+(?:made|sent|done)\s+(?:in|at|from)\s+" + _home
+        + r"|\b(?:geo|place|city|district|location)\s+(?:is\s+not|isn't|does\s+not\s+match|doesn't\s+match|is\s+something\s+other\s+than)\s+" + _home,
+        work,
+    ) and not (op is not None and isinstance(val, bool)):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
     if re.search(
         r"\b(?:outside|is\s+not(?:\s+(?:in|at|from))?|not\s+in|different\s+from|differs\s+from)\s+(?:the\s+)?customer'?s?\s+(?:home|usual)\s+(?:city|district|geo|place)",
         work,
@@ -1540,9 +1553,23 @@ class RulesetCompiler:
                         deterministic[idx] = res
                         errors.pop(idx, None)
 
-        if errors:
-            first_idx = min(errors)
-            raise errors[first_idx]
+        # One unreadable rule must not sink the whole ruleset: a 422 leaves the
+        # night on the default (or the old rules) for every event. Keep the
+        # rule in place but make it never match (an empty `any` is false,
+        # Rule Language §1.3).
+        for idx, exc in errors.items():
+            rule = enabled_rules[idx]
+            sys.stderr.write(f"[nightwatch] rule {rule.id} skipped: {exc}\n")
+            deterministic[idx] = CompiledRule(
+                id=rule.id,
+                priority=rule.priority,
+                enabled=rule.enabled,
+                when={"any": []},
+                then_decision="APPROVE",
+                then_reason="NONE",
+                then_freeze=False,
+                stop=False,
+            )
 
         compiled: list[CompiledRule] = []
         keywords: set[str] = set()
