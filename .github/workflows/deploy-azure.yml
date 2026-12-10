@@ -1,0 +1,42 @@
+name: Deploy Night Watch to Azure App Service
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-azure-main
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python -m unittest discover -t . -s tests
+
+      - name: Run Night 0 replay verification
+        run: python -m nightwatch.cli problem_set/Night_Watch_Night_0.json
+
+      - name: Package application
+        run: |
+          mkdir -p dist
+          zip -r dist/app.zip nightwatch problem_set/Night_Watch_Night_0.json
+
+      - name: Deploy to Azure App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: nightwatch-ruet-cse
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: dist/app.zip
